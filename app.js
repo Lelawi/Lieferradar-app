@@ -99,7 +99,7 @@ function renderLogin() {
 async function loadRestaurants(force = false) {
   if (restaurants && !force && Date.now() - loadedAt < 60_000) return restaurants;
   const [{ data: venues }, { data: deals }, { data: setting }] = await Promise.all([
-    sb.from('lr_venues').select('id,created_at,group_id,platform,slug,url,name,cuisine,image_url,rating,rating_count,price_range,eta_min,delivery_fee_cents,min_order_cents,small_order_fee,pricing,promos,badges,sections,online,menu_at,seen_at,lr_groups(id,name,favorite)').eq('household_id', household).limit(2000),
+    sb.from('lr_venues').select('id,created_at,group_id,platform,slug,url,name,address,cuisine,image_url,rating,rating_count,price_range,eta_min,delivery_fee_cents,min_order_cents,small_order_fee,pricing,promos,badges,sections,online,menu_at,seen_at,lr_groups(id,name,favorite)').eq('household_id', household).limit(2000),
     sb.from('lr_items').select('venue_id,name,price_cents,original_price_cents').eq('household_id', household).not('original_price_cents', 'is', null).limit(2000),
     sb.from('lr_settings').select('address,lat,discover_at,subscriptions').eq('household_id', household).maybeSingle(),
   ]);
@@ -347,6 +347,7 @@ function compareCol(r, p) {
     ${v.menu_at ? html`<div>${v.eta_min ? `${v.eta_min} Min.` : ''}</div>
       <div class="l">Min. ${cents(v.min_order_cents)}</div><div class="l">Gebühr ${fee != null ? `ab ${cents(fee)}` : '–'}</div>`
       : html`<div class="l">${p === 'wolt' ? 'lädt …' : 'Auswertung folgt'}</div>`}
+    ${v.address ? html`<div class="l" style="font-size:12px;margin-top:2px">${v.address}</div>` : ''}
     <a class="link small" style="color:var(--accent);font-weight:600" href="${safeUrl(v.url)}" target="_blank" rel="noopener">Öffnen</a></div>`;
 }
 
