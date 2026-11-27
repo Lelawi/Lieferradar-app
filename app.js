@@ -101,7 +101,7 @@ async function loadRestaurants(force = false) {
   const [{ data: venues }, { data: deals }, { data: setting }] = await Promise.all([
     sb.from('lr_venues').select('id,created_at,group_id,platform,slug,url,name,address,cuisine,image_url,rating,rating_count,price_range,eta_min,delivery_fee_cents,min_order_cents,small_order_fee,pricing,promos,badges,sections,online,menu_at,seen_at,lr_groups(id,name,favorite)').eq('household_id', household).limit(2000),
     sb.from('lr_items').select('venue_id,name,price_cents,original_price_cents').eq('household_id', household).not('original_price_cents', 'is', null).limit(2000),
-    sb.from('lr_settings').select('address,lat,discover_at,subscriptions').eq('household_id', household).maybeSingle(),
+    sb.from('lr_settings').select('address,lat,discover_at,subscriptions,fee_guess').eq('household_id', household).maybeSingle(),
   ]);
   delivery = setting;
   // Nur Restaurants, die beim letzten Umgebungs-Abruf dabei waren (nach Adresswechsel fallen alte weg); Favoriten bleiben
@@ -404,8 +404,11 @@ function feeParts(v, subtotal, deliveryPromo = null) {
   const rg = (pr.ranges || []).find((x) => subtotal >= x.min && (x.max === 0 || subtotal < x.max));
   return { delivery: base, service: rg ? Math.max(0, rg.a + (rg.b === -1 ? -subtotal : Math.round(rg.b * subtotal))) : 0 };
 }
+/** Eigene Schätzung für Gebühren, die der Dienst ohne Konto nicht zeigt (Uber Eats: Service + Lieferung; Lieferando: Service) */
+const extraFee = (p) => (p === 'wolt' ? 0 : Number(delivery?.fee_guess?.[p] || 0));
 function feeFor(v, subtotal, deliveryPromo = null) {
   const f = feeParts(v, subtotal, deliveryPromo);
+  if (extraFee(v.platform)) return (f.delivery || 0) + (f.service || 0) + extraFee(v.platform);
   if (f.delivery == null && f.service == null) return hasSub(v.platform) && subtotal >= SUB_MIN ? 0 : null;
   return (f.delivery || 0) + (f.service || 0);   // unbekannte Liefergebühr zählt 0 – wird im Warenkorb extra genannt
 }
@@ -475,7 +478,8 @@ async function renderCart() {
             <tr><td>Service-/Kleinbestellgebühr</td><td>${cents(o.parts.service)}</td></tr>`
             : html`<tr><td>Gebühren${o.sub ? html` <span class="minus">(${SUB_NAME[SUBS[o.p]]}: Lieferung 0 €)</span>` : ''}</td><td>${o.feeUnknown ? 'unbekannt' : cents(o.fee)}</td></tr>`}
           ${o.discount ? html`<tr><td class="minus">Aktion ${o.label}</td><td class="minus">−${cents(o.discount)}</td></tr>` : ''}</table>
-        ${o.parts && o.parts.delivery == null && !o.sub ? html`<div class="note">Zuzüglich Liefergebühr – ${PNAME[o.p]} zeigt sie nur mit Adresse im Konto (meist 0,49–2,99 €).</div>` : ''}
+        ${extraFee(o.p) ? html`<div class="muted small">inkl. ${cents(extraFee(o.p))} geschätzte Gebühren (Einstellungen)</div>`
+          : o.p !== 'wolt' ? html`<div class="note">${o.p === 'ubereats' ? 'Ohne Service- und Liefergebühr' : 'Ohne Servicegebühr'} – ${PNAME[o.p]} zeigt sie nur mit eurem Konto. Unter Einstellungen könnt ihr eure üblichen Gebühren eintragen.</div>` : ''}
         ${o.missing.length ? html`<div class="note">Nicht im Angebot: ${o.missing.join(', ')}</div>` : ''}
         ${o.belowMin ? html`<div class="note">Mindestbestellwert ${cents(o.v.min_order_cents)} nicht erreicht</div>` : ''}
         ${best && best !== o && !o.missing.length ? html`<div class="muted small" style="margin-top:6px">${cents(o.total - best.total)} teurer</div>` : ''}
@@ -519,6 +523,10 @@ async function renderSettings() {
     <h2>Eure Abos</h2>
     <div class="panel">${Object.entries(SUB_NAME).map(([k, n]) => html`<label class="cline" style="cursor:pointer"><span class="n">${n}</span>
       <input type="checkbox" data-sub="${k}" ${subs.has(k) ? raw('checked') : ''} style="width:22px;height:22px;accent-color:var(--accent)"></label>`)}</div>
+    <h2>Gebühren, die nur mit Konto sichtbar sind</h2>
+    <div class="panel">${['ubereats', 'lieferando'].map((p) => html`<label class="cline"><span class="n">${PNAME[p]}<br><span class="muted small">${p === 'ubereats' ? 'Service + Lieferung pro Bestellung' : 'Servicegebühr pro Bestellung'}</span></span>
+      <input type="text" inputmode="decimal" data-fee="${p}" value="${delivery?.fee_guess?.[p] ? (delivery.fee_guess[p] / 100).toFixed(2).replace('.', ',') : ''}" placeholder="0,00 €" style="width:90px;height:38px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:0 10px;text-align:right"></label>`)}</div>
+    <p class="note">Schau in eurer App an der Kasse, was zusätzlich zu den Gerichten anfällt, und trag es hier ein – der Vergleich rechnet es dann immer mit.</p>
     <p class="note">Mit Abo rechnet der Vergleich ab ${cents(SUB_MIN)} Bestellwert ohne Liefergebühr. Service- und Kleinbestellgebühr bleiben. Persönliche Gutscheine sieht die Station nicht, weil sie ohne eure Konten lädt.</p>
     <button class="btn ghost full" id="logout">Abmelden</button>`);
   view.querySelectorAll('[data-sub]').forEach((c) => { c.onchange = async () => {
@@ -527,6 +535,15 @@ async function renderSettings() {
     const { error } = await sb.from('lr_settings').upsert({ household_id: household, subscriptions: [...next] });
     if (error) { toast('Speichern fehlgeschlagen'); c.checked = !c.checked; return; }
     delivery = { ...(delivery || {}), subscriptions: [...next] };
+    toast('Gespeichert');
+  }; });
+  view.querySelectorAll('[data-fee]').forEach((inp) => { inp.onchange = async () => {
+    const v = Math.round(parseFloat(inp.value.replace(',', '.').replace(/[^0-9.]/g, '')) * 100);
+    const next = { ...(delivery?.fee_guess || {}) };
+    if (v > 0 && v < 3000) next[inp.dataset.fee] = v; else delete next[inp.dataset.fee];
+    const { error } = await sb.from('lr_settings').upsert({ household_id: household, fee_guess: next });
+    if (error) return toast('Speichern fehlgeschlagen');
+    delivery = { ...(delivery || {}), fee_guess: next };
     toast('Gespeichert');
   }; });
   document.getElementById('addr2').onclick = async () => {
