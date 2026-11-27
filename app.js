@@ -41,7 +41,7 @@ const ICON = {
 const view = document.getElementById('view');
 const tabs = document.getElementById('tabs');
 const cartbar = document.getElementById('cartbar');
-let session = null, household = null;
+let session = null, household = null, delivery = null;
 let restaurants = null;          // Map groupId → Restaurant (zusammengeführt über Dienste)
 let loadedAt = 0;
 let filter = { q: '', cuisine: null };
@@ -96,10 +96,14 @@ function renderLogin() {
 // ---------- Daten ----------
 async function loadRestaurants(force = false) {
   if (restaurants && !force && Date.now() - loadedAt < 60_000) return restaurants;
-  const [{ data: venues }, { data: deals }] = await Promise.all([
+  const [{ data: venues }, { data: deals }, { data: setting }] = await Promise.all([
     sb.from('lr_venues').select('id,group_id,platform,slug,url,name,cuisine,image_url,rating,rating_count,price_range,eta_min,delivery_fee_cents,min_order_cents,small_order_fee,pricing,promos,badges,sections,online,menu_at,seen_at,lr_groups(id,name,favorite)').eq('household_id', household).limit(2000),
     sb.from('lr_items').select('venue_id,name,price_cents,original_price_cents').eq('household_id', household).not('original_price_cents', 'is', null).limit(2000),
+    sb.from('lr_settings').select('address,lat,discover_at').eq('household_id', household).maybeSingle(),
   ]);
+  delivery = setting;
+  // Nur Restaurants, die beim letzten Umgebungs-Abruf dabei waren (nach Adresswechsel fallen alte weg); Favoriten bleiben
+  const lastSeen = Math.max(0, ...(venues || []).filter((v) => v.platform === 'wolt' && v.seen_at).map((v) => new Date(v.seen_at)));
   const dealsBy = {};
   for (const d of deals || []) (dealsBy[d.venue_id] ||= []).push(d);
   const map = new Map();
@@ -113,6 +117,7 @@ async function loadRestaurants(force = false) {
     r.itemDeals.push(...(dealsBy[v.id] || []).map((d) => ({ ...d, platform: v.platform })));
     r.promos = [...(r.promos || []), ...(v.promos || []).map((p) => ({ ...p, platform: v.platform }))];
     r.online = r.online || v.online !== false;
+    r.current = r.current || v.platform !== 'wolt' || !v.seen_at || new Date(v.seen_at) >= lastSeen - 2 * 3600_000;
     map.set(gid, r);
   }
   // Gleiche Aktion bei vielen Restaurants = Angebot für Gäste/Neukunden (die Station lädt ohne euer Konto) → nur Hinweis
@@ -186,7 +191,7 @@ function bindFavs() {
 async function renderDiscover() {
   if (!restaurants) loading('Restaurants laden …');
   const map = await loadRestaurants();
-  const all = [...map.values()].filter((r) => r.online !== false);
+  const all = [...map.values()].filter((r) => r.online !== false && (r.current || r.favorite));
   if (!all.length) {
     await request('discover', 'wolt', '');
     return render(html`<h1>Entdecken</h1><div class="empty"><div class="spinner" style="margin:0 auto 12px"></div>
@@ -206,7 +211,7 @@ async function renderDiscover() {
   if (browsing) for (const r of list) for (const s of r.sections) (sections[s] ||= []).push(r);
   const lastSeen = Math.max(...all.map((r) => new Date(Object.values(r.venues)[0]?.seen_at || 0)));
   render(html`
-    <div class="top"><div><div class="where">Liefern nach <b>Zuhause</b></div><h1 style="margin:0">Entdecken</h1></div><span class="spacer"></span>
+    <div class="top"><div><button class="where" id="addr" style="padding:0;text-align:left">Liefern nach <b>${delivery?.address || 'Zuhause'}</b> ›</button><h1 style="margin:0">Entdecken</h1></div><span class="spacer"></span>
       <button class="iconbtn" id="refresh" aria-label="Neu laden">${ICON.refresh}</button></div>
     <label class="search">${ICON.search}<input id="q" type="search" placeholder="Restaurant oder Küche suchen" value="${filter.q}" autocomplete="off"></label>
     <div class="chips">${cuisines.map((c) => html`<button class="chip ${filter.cuisine === c ? 'on' : ''}" data-c="${c}">${c}</button>`)}</div>
@@ -221,6 +226,14 @@ async function renderDiscover() {
   qi.oninput = () => { filter.q = qi.value; clearTimeout(qi.t); qi.t = setTimeout(() => { renderDiscover().then(() => { const n = document.getElementById('q'); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }); }, 250); };
   view.querySelectorAll('[data-c]').forEach((b) => { b.onclick = () => { filter.cuisine = filter.cuisine === b.dataset.c ? null : b.dataset.c; renderDiscover(); }; });
   document.getElementById('refresh').onclick = async () => { await request('discover', 'wolt', ''); toast('Station lädt die Umgebung neu …'); };
+  document.getElementById('addr').onclick = async () => {
+    const a = prompt('Lieferadresse (Straße Nr., PLZ Ort):', delivery?.address || '');
+    if (!a || a.trim() === delivery?.address) return;
+    const { error } = await sb.from('lr_settings').upsert({ household_id: household, address: a.trim(), lat: null, lon: null });
+    if (error) return toast('Speichern fehlgeschlagen');
+    await sb.from('lr_requests').insert({ household_id: household, kind: 'discover', platform: 'wolt', target: 'adresse' });
+    toast('Adresse gespeichert – Station lädt die Restaurants dort');
+  };
   bindFavs();
 }
 
