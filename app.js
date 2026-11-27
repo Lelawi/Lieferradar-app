@@ -397,8 +397,9 @@ const hasSub = (p) => (delivery?.subscriptions || []).includes(SUBS[p]);
 function feeParts(v, subtotal, deliveryPromo = null) {
   const pr = v.pricing;
   if (!pr) return { delivery: v.delivery_fee_cents ?? null, service: null };
-  let base = pr.base || 0;
-  if (deliveryPromo) base = deliveryPromo.percent ? Math.round(base * (1 - deliveryPromo.percent / 100)) : Math.max(0, base - (deliveryPromo.amount_cents || 0));
+  // base null = Liefergebühr unbekannt (Uber Eats ohne Adresse im Konto), Servicegebühr trotzdem
+  let base = pr.base == null ? (v.delivery_fee_cents ?? null) : pr.base;
+  if (deliveryPromo && base != null) base = deliveryPromo.percent ? Math.round(base * (1 - deliveryPromo.percent / 100)) : Math.max(0, base - (deliveryPromo.amount_cents || 0));
   if (hasSub(v.platform) && subtotal >= SUB_MIN) base = 0;
   const rg = (pr.ranges || []).find((x) => subtotal >= x.min && (x.max === 0 || subtotal < x.max));
   return { delivery: base, service: rg ? Math.max(0, rg.a + (rg.b === -1 ? -subtotal : Math.round(rg.b * subtotal))) : 0 };
@@ -406,7 +407,7 @@ function feeParts(v, subtotal, deliveryPromo = null) {
 function feeFor(v, subtotal, deliveryPromo = null) {
   const f = feeParts(v, subtotal, deliveryPromo);
   if (f.delivery == null && f.service == null) return hasSub(v.platform) && subtotal >= SUB_MIN ? 0 : null;
-  return (f.delivery || 0) + (f.service || 0);
+  return (f.delivery || 0) + (f.service || 0);   // unbekannte Liefergebühr zählt 0 – wird im Warenkorb extra genannt
 }
 
 function offerFor(r, p, menu) {
@@ -470,10 +471,11 @@ async function renderCart() {
         <table><tr><td>Gerichte</td><td>${cents(o.subtotal)}</td></tr>
           ${o.savedItems ? html`<tr><td class="minus">davon schon reduziert</td><td class="minus">−${cents(o.savedItems)}</td></tr>` : ''}
           ${(o.itemDeals || []).map((d) => html`<tr><td class="minus">Aktion ${d.label}</td><td class="minus">−${cents(d.amount)}</td></tr>`)}
-          ${o.parts?.service != null ? html`<tr><td>Liefergebühr${o.sub ? html` <span class="minus">(${SUB_NAME[SUBS[o.p]]})</span>` : ''}</td><td>${cents(o.parts.delivery)}</td></tr>
+          ${o.parts?.service != null ? html`<tr><td>Liefergebühr${o.sub ? html` <span class="minus">(${SUB_NAME[SUBS[o.p]]})</span>` : ''}</td><td>${o.parts.delivery == null ? 'unbekannt (+)' : cents(o.parts.delivery)}</td></tr>
             <tr><td>Service-/Kleinbestellgebühr</td><td>${cents(o.parts.service)}</td></tr>`
             : html`<tr><td>Gebühren${o.sub ? html` <span class="minus">(${SUB_NAME[SUBS[o.p]]}: Lieferung 0 €)</span>` : ''}</td><td>${o.feeUnknown ? 'unbekannt' : cents(o.fee)}</td></tr>`}
           ${o.discount ? html`<tr><td class="minus">Aktion ${o.label}</td><td class="minus">−${cents(o.discount)}</td></tr>` : ''}</table>
+        ${o.parts && o.parts.delivery == null && !o.sub ? html`<div class="note">Zuzüglich Liefergebühr – ${PNAME[o.p]} zeigt sie nur mit Adresse im Konto (meist 0,49–2,99 €).</div>` : ''}
         ${o.missing.length ? html`<div class="note">Nicht im Angebot: ${o.missing.join(', ')}</div>` : ''}
         ${o.belowMin ? html`<div class="note">Mindestbestellwert ${cents(o.v.min_order_cents)} nicht erreicht</div>` : ''}
         ${best && best !== o && !o.missing.length ? html`<div class="muted small" style="margin-top:6px">${cents(o.total - best.total)} teurer</div>` : ''}
