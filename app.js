@@ -190,6 +190,7 @@ function bindFavs() {
   }; });
 }
 
+let dishHits = null;   // Restaurants (Gruppen-IDs) mit passendem Gericht zur aktuellen Suche
 async function renderDiscover() {
   if (!restaurants) loading('Restaurants laden …');
   const map = await loadRestaurants();
@@ -197,14 +198,55 @@ async function renderDiscover() {
   if (!all.length) {
     await request('discover', 'wolt', '');
     return render(html`<h1>Entdecken</h1><div class="empty"><div class="spinner" style="margin:0 auto 12px"></div>
-      Die MarsiHome-Station lädt gerade die Restaurants in deiner Umgebung.<br>Das dauert ca. eine Minute.</div>`);
+      Die MarsiHome-Station lädt gerade die Restaurants in deiner Umgebung.<br>Das dauert ca. eine Minute.</div>
+      <button class="btn ghost full" id="addlink">Restaurant per Link hinzufügen</button>`), document.getElementById('addlink').onclick = addByLink;
   }
   const counts = {};
   for (const r of all) for (const c of r.cuisine) counts[c] = (counts[c] || 0) + 1;
   const cuisines = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 14).map(([c]) => c);
+  // Kopf (Suche, Küchen) nur einmal aufbauen – sonst schließt das iPhone bei jedem Buchstaben die Tastatur
+  render(html`
+    <div class="top"><div><button class="where" id="addr" style="padding:0;text-align:left">Liefern nach <b>${delivery?.address || 'Zuhause'}</b> ›</button><h1 style="margin:0">Entdecken</h1></div><span class="spacer"></span>
+      <button class="iconbtn" id="refresh" aria-label="Neu laden">${ICON.refresh}</button>
+      <a class="iconbtn" href="#/settings" aria-label="Einstellungen">${ICON.gear}</a></div>
+    <label class="search">${ICON.search}<input id="q" type="search" placeholder="Restaurant, Küche oder Gericht" value="${filter.q}" autocomplete="off" enterkeyhint="search"></label>
+    <div class="chips">${cuisines.map((c) => html`<button class="chip ${filter.cuisine === c ? 'on' : ''}" data-c="${c}">${c}</button>`)}</div>
+    <div id="results"></div>`);
+  const qi = document.getElementById('q');
+  qi.oninput = () => {
+    filter.q = qi.value; dishHits = null; showResults(all);
+    clearTimeout(qi.t);
+    qi.t = setTimeout(() => searchDishes(filter.q).then(() => showResults(all)), 350);
+  };
+  qi.onkeydown = (e) => { if (e.key === 'Enter') qi.blur(); };
+  view.querySelectorAll('[data-c]').forEach((b) => { b.onclick = () => {
+    filter.cuisine = filter.cuisine === b.dataset.c ? null : b.dataset.c;
+    view.querySelectorAll('[data-c]').forEach((x) => x.classList.toggle('on', x.dataset.c === filter.cuisine));
+    showResults(all);
+  }; });
+  document.getElementById('refresh').onclick = async () => { await request('discover', 'wolt', ''); toast('Station lädt die Umgebung neu …'); };
+  document.getElementById('addr').onclick = () => { location.hash = '#/settings'; };
+  if (filter.q && !dishHits) await searchDishes(filter.q);
+  showResults(all);
+}
+
+/** Gerichte in allen schon geladenen Speisekarten durchsuchen (ab 3 Zeichen) */
+async function searchDishes(q) {
+  const t = q.trim();
+  if (t.length < 3) { dishHits = null; return; }
+  const { data } = await sb.from('lr_items').select('venue_id').eq('household_id', household).ilike('name', `%${t.replace(/[%_,()]/g, ' ')}%`).limit(500);
+  if (filter.q !== q) return;   // inzwischen weitergetippt
+  const venueGroup = new Map();
+  for (const r of restaurants.values()) for (const v of Object.values(r.venues)) venueGroup.set(v.id, r.id);
+  dishHits = new Set((data || []).map((d) => venueGroup.get(d.venue_id)).filter(Boolean));
+}
+
+function showResults(all) {
+  const box = document.getElementById('results');
+  if (!box) return;
   const q = key(filter.q);
-  const match = (r) => (!q || key(r.name).includes(q) || r.cuisine.some((c) => key(c).includes(q))) && (!filter.cuisine || r.cuisine.includes(filter.cuisine));
-  const list = all.filter(match);
+  const byName = (r) => !q || key(r.name).includes(q) || r.cuisine.some((c) => key(c).includes(q)) || dishHits?.has(r.id);
+  const list = all.filter((r) => byName(r) && (!filter.cuisine || r.cuisine.includes(filter.cuisine)));
   const byRating = [...list].sort((a, b) => (b.rating || 0) - (a.rating || 0));
   const browsing = !q && !filter.cuisine;
   const favs = list.filter((r) => r.favorite);
@@ -212,33 +254,16 @@ async function renderDiscover() {
   const sections = {};
   if (browsing) for (const r of list) for (const s of r.sections) (sections[s] ||= []).push(r);
   const lastSeen = Math.max(...all.map((r) => new Date(Object.values(r.venues)[0]?.seen_at || 0)));
-  render(html`
-    <div class="top"><div><button class="where" id="addr" style="padding:0;text-align:left">Liefern nach <b>${delivery?.address || 'Zuhause'}</b> ›</button><h1 style="margin:0">Entdecken</h1></div><span class="spacer"></span>
-      <button class="iconbtn" id="refresh" aria-label="Neu laden">${ICON.refresh}</button>
-      <a class="iconbtn" href="#/settings" aria-label="Einstellungen">${ICON.gear}</a></div>
-    <label class="search">${ICON.search}<input id="q" type="search" placeholder="Restaurant oder Küche suchen" value="${filter.q}" autocomplete="off"></label>
-    <div class="chips">${cuisines.map((c) => html`<button class="chip ${filter.cuisine === c ? 'on' : ''}" data-c="${c}">${c}</button>`)}</div>
-    ${favs.length ? html`<h2>Deine Favoriten</h2><div class="rail">${favs.map(venueCard)}</div>` : ''}
-    ${deals.length ? html`<h2>Angebote</h2><div class="rail">${deals.map(venueCard)}</div>` : ''}
+  box.innerHTML = String(html`
+    ${browsing && favs.length ? html`<h2>Deine Favoriten</h2><div class="rail">${favs.map(venueCard)}</div>` : ''}
+    ${browsing && deals.length ? html`<h2>Angebote</h2><div class="rail">${deals.map(venueCard)}</div>` : ''}
     ${Object.entries(sections).filter(([, rs]) => rs.length >= 3).slice(0, 5).map(([s, rs]) => html`<h2>${SECTION_DE[s] || s}</h2><div class="rail">${rs.slice(0, 12).map(venueCard)}</div>`)}
     <h2>${browsing ? 'Alle Restaurants' : `${list.length} Treffer`}</h2>
     <div class="grid">${byRating.map(venueCard)}</div>
-    ${!list.length ? html`<div class="empty">Nichts gefunden.</div>` : ''}
+    ${!list.length ? html`<div class="empty">Nichts gefunden${q.length >= 3 && !dishHits ? ' (Gerichte werden gesucht …)' : ''}.<br>Nicht bei Wolt? Dann per Link hinzufügen.</div>` : ''}
     <button class="btn ghost full" id="addlink">Restaurant nicht dabei? Per Link hinzufügen</button>
-    <p class="note">Stand der Restaurantliste: ${ago(lastSeen)}. Preise und Aktionen lädt die Station, sobald du ein Restaurant öffnest.</p>`);
-  const qi = document.getElementById('q');
-  qi.oninput = () => { filter.q = qi.value; clearTimeout(qi.t); qi.t = setTimeout(() => { renderDiscover().then(() => { const n = document.getElementById('q'); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }); }, 250); };
-  view.querySelectorAll('[data-c]').forEach((b) => { b.onclick = () => { filter.cuisine = filter.cuisine === b.dataset.c ? null : b.dataset.c; renderDiscover(); }; });
+    <p class="note">Stand der Restaurantliste: ${ago(lastSeen)}. Gerichte findet die Suche bei Restaurants, deren Speisekarte schon geladen ist.</p>`);
   document.getElementById('addlink').onclick = addByLink;
-  document.getElementById('refresh').onclick = async () => { await request('discover', 'wolt', ''); toast('Station lädt die Umgebung neu …'); };
-  document.getElementById('addr').onclick = async () => {
-    const a = prompt('Lieferadresse (Straße Nr., PLZ Ort):', delivery?.address || '');
-    if (!a || a.trim() === delivery?.address) return;
-    const { error } = await sb.from('lr_settings').upsert({ household_id: household, address: a.trim(), lat: null, lon: null });
-    if (error) return toast('Speichern fehlgeschlagen');
-    await sb.from('lr_requests').insert({ household_id: household, kind: 'discover', platform: 'wolt', target: 'adresse' });
-    toast('Adresse gespeichert – Station lädt die Restaurants dort');
-  };
   bindFavs();
 }
 
