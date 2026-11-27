@@ -115,12 +115,18 @@ async function loadRestaurants(force = false) {
     r.online = r.online || v.online !== false;
     map.set(gid, r);
   }
+  // Gleiche Aktion bei vielen Restaurants = Angebot für Gäste/Neukunden (die Station lädt ohne euer Konto) → nur Hinweis
+  const withPromos = (venues || []).filter((v) => v.menu_at && v.platform === 'wolt');
+  const count = {};
+  for (const v of withPromos) for (const p of v.promos || []) count[p.text] = (count[p.text] || 0) + 1;
+  for (const r of map.values()) for (const p of r.promos || []) p.general = withPromos.length >= 2 && count[p.text] >= Math.max(2, withPromos.length * 0.5);
+  for (const v of venues || []) for (const p of v.promos || []) p.general = withPromos.length >= 2 && count[p.text] >= Math.max(2, withPromos.length * 0.5);
   restaurants = map; loadedAt = Date.now();
   return map;
 }
-const hasDeal = (r) => (r.promos || []).some((p) => !p.plus) || r.itemDeals.length > 0;
+const hasDeal = (r) => (r.promos || []).some((p) => !p.plus && !p.general) || r.itemDeals.length > 0;
 function dealText(r) {
-  const p = (r.promos || []).find((x) => !x.plus && x.kind === 'basket') || (r.promos || []).find((x) => !x.plus);
+  const p = (r.promos || []).find((x) => !x.plus && !x.general && x.kind === 'basket') || (r.promos || []).find((x) => !x.plus && !x.general);
   if (p) return promoShort(p);
   if (r.itemDeals.length) return `${r.itemDeals.length} Gericht${r.itemDeals.length > 1 ? 'e' : ''} reduziert`;
   return null;
@@ -133,9 +139,10 @@ function promoShort(p) {
 }
 
 async function request(kind, platform, target) {
-  const { data: open } = await sb.from('lr_requests').select('id').eq('household_id', household).eq('kind', kind)
-    .eq('target', target ?? '').in('status', ['open', 'running']).limit(1);
-  if (open?.length) return;
+  const since = new Date(Date.now() - 30 * 60_000).toISOString();
+  const { data: recent } = await sb.from('lr_requests').select('id,status,created_at').eq('household_id', household).eq('kind', kind)
+    .eq('target', target ?? '').or(`status.in.(open,running),created_at.gte.${since}`).limit(1);
+  if (recent?.length) return;
   await sb.from('lr_requests').insert({ household_id: household, kind, platform, target: target ?? '' });
 }
 let channel = null;
@@ -145,6 +152,7 @@ function watchRequests() {
     const s = p.new?.status;
     if (s === 'done' || s === 'error') {
       if (s === 'error' && p.new.error && !/Auswertung folgt/.test(p.new.error)) toast(p.new.error);
+      menuCache = {};
       loadRestaurants(true).then(() => route());
     }
   }).subscribe();
@@ -240,8 +248,9 @@ async function renderVenue(gid) {
   const r = map.get(gid);
   if (!r) return render(html`<div class="empty">Restaurant nicht gefunden.</div>`);
   const stale = Object.values(r.venues).filter((v) => !v.menu_at || Date.now() - new Date(v.menu_at) > 3 * 3600_000);
+  const loadingMenu = stale.filter((v) => v.platform === 'wolt' || v.menu_at);
   for (const v of stale) await request('menu', v.platform, v.platform === 'wolt' ? v.slug : v.url);
-  const menu = menuCache[gid] || await loadMenu(r);
+  const menu = menuCache[gid]?.length ? menuCache[gid] : await loadMenu(r);
   const cats = [...new Set(menu.map((i) => i.category || 'Weitere'))];
   const inCart = cart?.group === gid ? cart.lines : {};
   const priceRow = (it) => {
@@ -254,15 +263,15 @@ async function renderVenue(gid) {
     <h1 style="margin-top:14px">${r.name}</h1>
     <div class="muted small">${r.rating ? `★ ${(Number(r.rating) / 2).toFixed(1).replace('.', ',')} (${r.ratingCount || 0}) · ` : ''}${r.cuisine.join(', ')}</div>
     <div class="compare">${PLATFORMS.map((p) => compareCol(r, p))}</div>
-    ${(r.promos?.length || r.itemDeals.length) ? html`<div class="deals">${(r.promos || []).map((p) => html`<div class="deal"><b>${PNAME[p.platform]}</b><span>${promoShort(p)}${p.plus ? ' · nur mit Wolt+' : ''}</span></div>`)}</div>` : ''}
-    ${stale.length ? html`<div class="note"><span class="spinner" style="display:inline-block;vertical-align:middle;margin-right:6px"></span>Station holt gerade aktuelle Preise …</div>` : ''}
+    ${(r.promos?.length || r.itemDeals.length) ? html`<div class="deals">${(r.promos || []).map((p) => html`<div class="deal"><b>${PNAME[p.platform]}</b><span>${promoShort(p)}${p.plus ? ' · nur mit Wolt+' : ''}${p.general ? ' · vermutlich nur für Neukunden, nicht eingerechnet' : ''}</span></div>`)}</div>` : ''}
+    ${loadingMenu.length ? html`<div class="note"><span class="spinner" style="display:inline-block;vertical-align:middle;margin-right:6px"></span>Station holt gerade aktuelle Preise …</div>` : ''}
     ${menu.length ? html`<div class="cats">${cats.map((c, i) => html`<a class="chip" href="#cat${i}" data-jump="cat${i}">${c}</a>`)}</div>
       ${cats.map((c, i) => html`<h3 id="cat${i}">${c}</h3>${menu.filter((it) => (it.category || 'Weitere') === c).map((it) => html`
         <div class="item"><div class="txt"><div class="n">${it.name}</div>${it.description ? html`<div class="d">${it.description}</div>` : ''}${priceRow(it)}</div>
           ${it.image ? html`<div class="pic" style="${bg(it.image)}">${inCart[it.key] ? html`<span class="qty">${inCart[it.key]}</span>` : ''}<button class="add" data-add="${it.key}" aria-label="Hinzufügen">+</button></div>`
             : html`<div style="position:relative">${inCart[it.key] ? html`<span class="qty">${inCart[it.key]}</span>` : ''}<button class="add" data-add="${it.key}" aria-label="Hinzufügen">+</button></div>`}
         </div>`)}`)}`
-      : html`<div class="empty">${stale.length ? 'Speisekarte wird geladen …' : 'Keine Speisekarte vorhanden.'}</div>`}`);
+      : html`<div class="empty">${loadingMenu.length ? 'Speisekarte wird geladen …' : 'Keine Speisekarte vorhanden.'}</div>`}`);
   bindFavs();
   view.querySelectorAll('[data-jump]').forEach((a) => { a.onclick = (e) => { e.preventDefault(); document.getElementById(a.dataset.jump)?.scrollIntoView({ behavior: 'smooth' }); }; });
   view.querySelectorAll('[data-add]').forEach((b) => { b.onclick = () => addToCart(r, b.dataset.add); });
@@ -328,7 +337,7 @@ function offerFor(r, p, menu) {
     subtotal += x.price * q; count += q;
   }
   if (!count) return { p, v, missing, empty: true };
-  const promos = (v.promos || []).filter((x) => !x.plus && subtotal >= (x.min_cents || 0));
+  const promos = (v.promos || []).filter((x) => !x.plus && !x.general && subtotal >= (x.min_cents || 0));
   let discount = 0, label = null;
   for (const x of promos.filter((x) => x.kind === 'basket')) {
     const d = x.amount_cents ?? Math.round((x.percent || 0) / 100 * subtotal);
@@ -345,7 +354,7 @@ async function renderCart() {
   const map = await loadRestaurants();
   const r = map.get(cart.group);
   if (!r) { cart = null; saveCart(); return renderCart(); }
-  const menu = menuCache[r.id] || await loadMenu(r);
+  const menu = menuCache[r.id]?.length ? menuCache[r.id] : await loadMenu(r);
   const offers = PLATFORMS.map((p) => offerFor(r, p, menu)).filter(Boolean);
   const valid = offers.filter((o) => !o.empty && !o.missing.length && !o.belowMin);
   const best = valid.sort((a, b) => a.total - b.total)[0];
