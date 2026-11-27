@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Lieferradar</title>
+  <meta name="description" content="Restaurants in der Nähe – Preise von Wolt, Lieferando und Uber Eats im Vergleich.">
+  <meta name="theme-color" content="#FF6B2C">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Lieferradar">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="styles.css?v=202611271652">
+</head>
+<body>
+  <main id="view" tabindex="-1" aria-live="polite"></main>
+  <button id="cartbar" class="cartbar" hidden></button>
+  <nav id="tabs" class="tabs" hidden aria-label="Hauptmenü">
+    <a href="#/" data-tab="discover"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><span>Entdecken</span></a>
+    <a href="#/favs" data-tab="favs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg><span>Favoriten</span></a>
+    <a href="#/cart" data-tab="cart"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h2l2.4 11h11L21 8H6.2"/><circle cx="9" cy="20" r="1.4"/><circle cx="18" cy="20" r="1.4"/></svg><span>Warenkorb</span><b id="cartBadge" hidden></b></a>
+  </nav>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script src="vendor/supabase.js?v=202611271652"></script>
+  <script type="module" src="app.js?v=202611271652"></script>
+</body>
+</html>

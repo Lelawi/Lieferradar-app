@@ -1,0 +1,395 @@
+// Lieferradar – Restaurants in der Nähe, Preise von Wolt / Lieferando / Uber Eats im Vergleich.
+// Läuft komplett im Browser; Daten kommen aus Supabase (Tabellen lr_*), geladen von der MarsiHome-Station im Heimnetz.
+const { createClient } = window.supabase;
+const sb = createClient('https://obxwqvmmirmbfktjvhxf.supabase.co', 'sb_publishable_z8qJ_vabWK3oWcczXR2YpQ_XVu7kO5s', {
+  auth: { persistSession: true, autoRefreshToken: true, storageKey: 'lieferradar-auth', lock: async (_n, _t, fn) => await fn() },
+});
+
+const PLATFORMS = ['wolt', 'lieferando', 'ubereats'];
+const PNAME = { wolt: 'Wolt', lieferando: 'Lieferando', ubereats: 'Uber Eats' };
+const PSHORT = { wolt: 'W', lieferando: 'L', ubereats: 'U' };
+const SECTION_DE = {
+  'Popular right now': 'Gerade beliebt', 'Fastest delivery': 'Am schnellsten da', 'Top-rated': 'Am besten bewertet',
+  'Local favorites': 'Lieblinge der Nachbarschaft', 'New restaurants on Wolt': 'Neu', 'Dinner near you': 'Abendessen in der Nähe',
+  'Vegan & vegetarian friendly': 'Vegan & vegetarisch', 'For burger lovers': 'Burger', 'Wolt+ Specials ⭐️': 'Wolt+ Specials',
+};
+
+// ---------- Hilfen ----------
+class Raw { constructor(s) { this.s = s; } toString() { return this.s; } }
+const raw = (s) => new Raw(String(s ?? ''));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function toHtml(v) { if (v == null || v === false) return ''; if (v instanceof Raw) return v.s; if (Array.isArray(v)) return v.map(toHtml).join(''); return esc(String(v)); }
+function html(strings, ...values) { let out = ''; strings.forEach((s, i) => { out += s; if (i < values.length) out += toHtml(values[i]); }); return new Raw(out); }
+const eur = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
+const cents = (c) => (c == null ? '–' : eur.format(c / 100));
+const safeUrl = (u) => { try { const x = new URL(u); return x.protocol === 'https:' ? x.toString() : '#'; } catch { return '#'; } };
+const bg = (u) => (u ? raw(`background-image:url('${esc(safeUrl(u))}')`) : '');
+const key = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/ß/g, 'ss').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+function ago(d) {
+  if (!d) return 'noch nie'; const m = (Date.now() - new Date(d)) / 60000;
+  return m < 2 ? 'gerade eben' : m < 60 ? `vor ${Math.round(m)} Min.` : m < 1440 ? `vor ${Math.round(m / 60)} Std.` : `vor ${Math.round(m / 1440)} Tagen`;
+}
+function toast(t) { const el = document.getElementById('toast'); el.textContent = t; el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => { el.hidden = true; }, 2600); }
+const ICON = {
+  back: raw('<svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>'),
+  heart: raw('<svg viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg>'),
+  refresh: raw('<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg>'),
+  search: raw('<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>'),
+};
+
+// ---------- Zustand ----------
+const view = document.getElementById('view');
+const tabs = document.getElementById('tabs');
+const cartbar = document.getElementById('cartbar');
+let session = null, household = null;
+let restaurants = null;          // Map groupId → Restaurant (zusammengeführt über Dienste)
+let loadedAt = 0;
+let filter = { q: '', cuisine: null };
+let cart = (() => { try { return JSON.parse(localStorage.getItem('lr-cart')) || null; } catch { return null; } })();
+const saveCart = () => { try { localStorage.setItem('lr-cart', JSON.stringify(cart)); } catch { /* privat */ } updateCartUi(); };
+
+// ---------- Start ----------
+if ('serviceWorker' in navigator && !window.lrNative) navigator.serviceWorker.register('sw.js').catch(() => {});
+if (window.lrNative?.access_token) {
+  // In MarsiHome: Anmeldung der App übernehmen (kein zweites Login)
+  await sb.auth.setSession({ access_token: window.lrNative.access_token, refresh_token: window.lrNative.refresh_token }).catch(() => {});
+}
+session = (await sb.auth.getSession()).data.session;
+sb.auth.onAuthStateChange((ev, s) => { if (ev === 'INITIAL_SESSION') return; const was = !!session; session = s; if (!!s !== was) { household = null; route(); } });
+window.addEventListener('hashchange', route);
+cartbar.onclick = () => { location.hash = '#/cart'; };
+route();
+
+function render(c) { view.innerHTML = String(c); }
+function setTab(t) { tabs.hidden = false; tabs.querySelectorAll('a').forEach((a) => a.classList.toggle('on', a.dataset.tab === t)); }
+function loading(t = 'Lädt …') { render(html`<div class="loading"><span class="spinner"></span>${t}</div>`); }
+
+async function route() {
+  if (!session) { tabs.hidden = true; cartbar.hidden = true; return renderLogin(); }
+  if (!household) {
+    const { data } = await sb.from('household_members').select('household_id').eq('user_id', session.user.id).limit(1);
+    household = data?.[0]?.household_id;
+    if (!household) return render(html`<div class="empty">Dieses Konto gehört zu keinem MarsiHome-Haushalt.</div>`);
+    watchRequests();
+  }
+  const h = location.hash || '#/';
+  const m = h.match(/^#\/v\/([0-9a-f-]+)/);
+  updateCartUi();
+  if (m) { setTab('discover'); return renderVenue(m[1]); }
+  if (h.startsWith('#/favs')) { setTab('favs'); return renderFavs(); }
+  if (h.startsWith('#/cart')) { setTab('cart'); return renderCart(); }
+  setTab('discover'); return renderDiscover();
+}
+
+function renderLogin() {
+  render(html`<h1>Lieferradar</h1><p class="muted">Mit deinem MarsiHome-Konto anmelden.</p>
+    <form id="login"><input class="field" name="email" type="email" autocomplete="username" placeholder="E-Mail" required>
+    <input class="field" name="password" type="password" autocomplete="current-password" placeholder="Passwort" required>
+    <button class="btn accent full">Anmelden</button></form>`);
+  document.getElementById('login').onsubmit = async (e) => {
+    e.preventDefault(); const f = new FormData(e.target);
+    const { error } = await sb.auth.signInWithPassword({ email: f.get('email'), password: f.get('password') });
+    if (error) toast('Anmeldung fehlgeschlagen');
+  };
+}
+
+// ---------- Daten ----------
+async function loadRestaurants(force = false) {
+  if (restaurants && !force && Date.now() - loadedAt < 60_000) return restaurants;
+  const [{ data: venues }, { data: deals }] = await Promise.all([
+    sb.from('lr_venues').select('id,group_id,platform,slug,url,name,cuisine,image_url,rating,rating_count,price_range,eta_min,delivery_fee_cents,min_order_cents,small_order_fee,pricing,promos,badges,sections,online,menu_at,seen_at,lr_groups(id,name,favorite)').eq('household_id', household).limit(2000),
+    sb.from('lr_items').select('venue_id,name,price_cents,original_price_cents').eq('household_id', household).not('original_price_cents', 'is', null).limit(2000),
+  ]);
+  const dealsBy = {};
+  for (const d of deals || []) (dealsBy[d.venue_id] ||= []).push(d);
+  const map = new Map();
+  for (const v of venues || []) {
+    const gid = v.group_id || v.id;
+    const r = map.get(gid) || { id: gid, name: v.lr_groups?.name || v.name, favorite: !!v.lr_groups?.favorite, venues: {}, cuisine: [], sections: [], itemDeals: [] };
+    r.venues[v.platform] = v;
+    r.image ||= v.image_url; r.rating ??= v.rating; r.ratingCount ??= v.rating_count; r.eta ??= v.eta_min;
+    r.cuisine = [...new Set([...r.cuisine, ...(v.cuisine || [])])];
+    r.sections = [...new Set([...r.sections, ...(v.sections || [])])];
+    r.itemDeals.push(...(dealsBy[v.id] || []).map((d) => ({ ...d, platform: v.platform })));
+    r.promos = [...(r.promos || []), ...(v.promos || []).map((p) => ({ ...p, platform: v.platform }))];
+    r.online = r.online || v.online !== false;
+    map.set(gid, r);
+  }
+  restaurants = map; loadedAt = Date.now();
+  return map;
+}
+const hasDeal = (r) => (r.promos || []).some((p) => !p.plus) || r.itemDeals.length > 0;
+function dealText(r) {
+  const p = (r.promos || []).find((x) => !x.plus && x.kind === 'basket') || (r.promos || []).find((x) => !x.plus);
+  if (p) return promoShort(p);
+  if (r.itemDeals.length) return `${r.itemDeals.length} Gericht${r.itemDeals.length > 1 ? 'e' : ''} reduziert`;
+  return null;
+}
+function promoShort(p) {
+  const what = p.kind === 'delivery' ? 'Lieferung' : '';
+  const val = p.amount_cents != null ? (p.kind === 'delivery' && p.amount_cents === 0 ? '0 €' : `−${cents(p.amount_cents)}`) : p.percent ? `−${Math.round(p.percent)} %` : '';
+  const min = p.min_cents ? ` ab ${cents(p.min_cents)}` : '';
+  return val ? `${val}${what ? ' ' + what : ''}${min}` : p.text;
+}
+
+async function request(kind, platform, target) {
+  const { data: open } = await sb.from('lr_requests').select('id').eq('household_id', household).eq('kind', kind)
+    .eq('target', target ?? '').in('status', ['open', 'running']).limit(1);
+  if (open?.length) return;
+  await sb.from('lr_requests').insert({ household_id: household, kind, platform, target: target ?? '' });
+}
+let channel = null;
+function watchRequests() {
+  channel?.unsubscribe();
+  channel = sb.channel('lr-req').on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'lr_requests', filter: `household_id=eq.${household}` }, (p) => {
+    const s = p.new?.status;
+    if (s === 'done' || s === 'error') {
+      if (s === 'error' && p.new.error && !/Auswertung folgt/.test(p.new.error)) toast(p.new.error);
+      loadRestaurants(true).then(() => route());
+    }
+  }).subscribe();
+}
+
+// ---------- Entdecken ----------
+function venueCard(r) {
+  const deal = dealText(r);
+  return html`<a class="venue" href="#/v/${r.id}">
+    <div class="img" style="${bg(r.image)}"></div>
+    <div class="badges">${deal ? html`<span class="badge">${deal}</span>` : ''}</div>
+    <button class="heart fav ${r.favorite ? 'on' : ''}" data-fav="${r.id}" aria-label="Favorit">${ICON.heart}</button>
+    <div class="body"><div class="name">${r.name}</div>
+      <div class="meta">${r.rating ? html`<span>★ ${(Number(r.rating) / 2).toFixed(1).replace('.', ',')}</span><span class="dot"></span>` : ''}
+        ${r.eta ? html`<span>${r.eta} Min.</span><span class="dot"></span>` : ''}
+        <span>${r.cuisine.slice(0, 2).join(', ')}</span><span class="spacer"></span>${platBadges(r)}</div></div></a>`;
+}
+const platBadges = (r) => html`<span class="plats">${PLATFORMS.map((p) => html`<span class="plat ${r.venues[p] ? p : 'off'}" title="${PNAME[p]}">${PSHORT[p]}</span>`)}</span>`;
+
+function bindFavs() {
+  view.querySelectorAll('[data-fav]').forEach((b) => { b.onclick = async (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const r = restaurants.get(b.dataset.fav); if (!r) return;
+    r.favorite = !r.favorite; b.classList.toggle('on', r.favorite);
+    const gid = Object.values(r.venues)[0]?.group_id;
+    if (gid) await sb.from('lr_groups').update({ favorite: r.favorite }).eq('id', gid);
+    toast(r.favorite ? 'Zu Favoriten hinzugefügt – Angebote werden gemeldet' : 'Aus Favoriten entfernt');
+  }; });
+}
+
+async function renderDiscover() {
+  if (!restaurants) loading('Restaurants laden …');
+  const map = await loadRestaurants();
+  const all = [...map.values()].filter((r) => r.online !== false);
+  if (!all.length) {
+    await request('discover', 'wolt', '');
+    return render(html`<h1>Entdecken</h1><div class="empty"><div class="spinner" style="margin:0 auto 12px"></div>
+      Die MarsiHome-Station lädt gerade die Restaurants in deiner Umgebung.<br>Das dauert ca. eine Minute.</div>`);
+  }
+  const counts = {};
+  for (const r of all) for (const c of r.cuisine) counts[c] = (counts[c] || 0) + 1;
+  const cuisines = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 14).map(([c]) => c);
+  const q = key(filter.q);
+  const match = (r) => (!q || key(r.name).includes(q) || r.cuisine.some((c) => key(c).includes(q))) && (!filter.cuisine || r.cuisine.includes(filter.cuisine));
+  const list = all.filter(match);
+  const byRating = [...list].sort((a, b) => (b.rating || 0) - (a.rating || 0));
+  const browsing = !q && !filter.cuisine;
+  const favs = list.filter((r) => r.favorite);
+  const deals = list.filter(hasDeal);
+  const sections = {};
+  if (browsing) for (const r of list) for (const s of r.sections) (sections[s] ||= []).push(r);
+  const lastSeen = Math.max(...all.map((r) => new Date(Object.values(r.venues)[0]?.seen_at || 0)));
+  render(html`
+    <div class="top"><div><div class="where">Liefern nach <b>Zuhause</b></div><h1 style="margin:0">Entdecken</h1></div><span class="spacer"></span>
+      <button class="iconbtn" id="refresh" aria-label="Neu laden">${ICON.refresh}</button></div>
+    <label class="search">${ICON.search}<input id="q" type="search" placeholder="Restaurant oder Küche suchen" value="${filter.q}" autocomplete="off"></label>
+    <div class="chips">${cuisines.map((c) => html`<button class="chip ${filter.cuisine === c ? 'on' : ''}" data-c="${c}">${c}</button>`)}</div>
+    ${favs.length ? html`<h2>Deine Favoriten</h2><div class="rail">${favs.map(venueCard)}</div>` : ''}
+    ${deals.length ? html`<h2>Angebote</h2><div class="rail">${deals.map(venueCard)}</div>` : ''}
+    ${Object.entries(sections).filter(([, rs]) => rs.length >= 3).slice(0, 5).map(([s, rs]) => html`<h2>${SECTION_DE[s] || s}</h2><div class="rail">${rs.slice(0, 12).map(venueCard)}</div>`)}
+    <h2>${browsing ? 'Alle Restaurants' : `${list.length} Treffer`}</h2>
+    <div class="grid">${byRating.map(venueCard)}</div>
+    ${!list.length ? html`<div class="empty">Nichts gefunden.</div>` : ''}
+    <p class="note">Stand der Restaurantliste: ${ago(lastSeen)}. Preise und Aktionen lädt die Station, sobald du ein Restaurant öffnest.</p>`);
+  const qi = document.getElementById('q');
+  qi.oninput = () => { filter.q = qi.value; clearTimeout(qi.t); qi.t = setTimeout(() => { renderDiscover().then(() => { const n = document.getElementById('q'); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }); }, 250); };
+  view.querySelectorAll('[data-c]').forEach((b) => { b.onclick = () => { filter.cuisine = filter.cuisine === b.dataset.c ? null : b.dataset.c; renderDiscover(); }; });
+  document.getElementById('refresh').onclick = async () => { await request('discover', 'wolt', ''); toast('Station lädt die Umgebung neu …'); };
+  bindFavs();
+}
+
+// ---------- Restaurant ----------
+let menuCache = {};
+async function loadMenu(r) {
+  const ids = Object.values(r.venues).map((v) => v.id);
+  const { data } = await sb.from('lr_items').select('venue_id,ext_id,name,key,description,category,position,price_cents,original_price_cents,plus_only,image_url').in('venue_id', ids).order('position').limit(3000);
+  const byVenue = Object.fromEntries(Object.entries(r.venues).map(([p, v]) => [v.id, p]));
+  const items = new Map();
+  for (const it of data || []) {
+    const p = byVenue[it.venue_id];
+    const e = items.get(it.key) || { key: it.key, name: it.name, description: it.description, category: it.category, position: it.position, image: it.image_url, prices: {} };
+    e.prices[p] = { price: it.price_cents, orig: it.original_price_cents, plus: it.plus_only };
+    if (p === 'wolt' || !e.category) { e.category = it.category || e.category; e.position = Math.min(e.position, it.position ?? 9999); }
+    e.image ||= it.image_url; e.description ||= it.description;
+    items.set(it.key, e);
+  }
+  menuCache[r.id] = [...items.values()].sort((a, b) => (a.position ?? 9999) - (b.position ?? 9999));
+  return menuCache[r.id];
+}
+
+async function renderVenue(gid) {
+  const map = await loadRestaurants();
+  const r = map.get(gid);
+  if (!r) return render(html`<div class="empty">Restaurant nicht gefunden.</div>`);
+  const stale = Object.values(r.venues).filter((v) => !v.menu_at || Date.now() - new Date(v.menu_at) > 3 * 3600_000);
+  for (const v of stale) await request('menu', v.platform, v.platform === 'wolt' ? v.slug : v.url);
+  const menu = menuCache[gid] || await loadMenu(r);
+  const cats = [...new Set(menu.map((i) => i.category || 'Weitere'))];
+  const inCart = cart?.group === gid ? cart.lines : {};
+  const priceRow = (it) => {
+    const avail = PLATFORMS.filter((p) => it.prices[p]);
+    const best = Math.min(...avail.map((p) => it.prices[p].price));
+    return html`<div class="prices">${avail.map((p) => { const x = it.prices[p]; return html`<span class="pp ${p} ${avail.length > 1 && x.price === best ? 'best' : ''}"><i>${PSHORT[p]}</i>${cents(x.price)}${x.orig ? html`<s>${cents(x.orig)}</s>` : ''}${x.plus ? ' (Wolt+)' : ''}</span>`; })}</div>`;
+  };
+  render(html`
+    <div class="hero" style="${bg(r.image)}"><a class="back" href="#/">${ICON.back}</a><button class="heart ${r.favorite ? 'on' : ''}" data-fav="${r.id}">${ICON.heart}</button></div>
+    <h1 style="margin-top:14px">${r.name}</h1>
+    <div class="muted small">${r.rating ? `★ ${(Number(r.rating) / 2).toFixed(1).replace('.', ',')} (${r.ratingCount || 0}) · ` : ''}${r.cuisine.join(', ')}</div>
+    <div class="compare">${PLATFORMS.map((p) => compareCol(r, p))}</div>
+    ${(r.promos?.length || r.itemDeals.length) ? html`<div class="deals">${(r.promos || []).map((p) => html`<div class="deal"><b>${PNAME[p.platform]}</b><span>${promoShort(p)}${p.plus ? ' · nur mit Wolt+' : ''}</span></div>`)}</div>` : ''}
+    ${stale.length ? html`<div class="note"><span class="spinner" style="display:inline-block;vertical-align:middle;margin-right:6px"></span>Station holt gerade aktuelle Preise …</div>` : ''}
+    ${menu.length ? html`<div class="cats">${cats.map((c, i) => html`<a class="chip" href="#cat${i}" data-jump="cat${i}">${c}</a>`)}</div>
+      ${cats.map((c, i) => html`<h3 id="cat${i}">${c}</h3>${menu.filter((it) => (it.category || 'Weitere') === c).map((it) => html`
+        <div class="item"><div class="txt"><div class="n">${it.name}</div>${it.description ? html`<div class="d">${it.description}</div>` : ''}${priceRow(it)}</div>
+          ${it.image ? html`<div class="pic" style="${bg(it.image)}">${inCart[it.key] ? html`<span class="qty">${inCart[it.key]}</span>` : ''}<button class="add" data-add="${it.key}" aria-label="Hinzufügen">+</button></div>`
+            : html`<div style="position:relative">${inCart[it.key] ? html`<span class="qty">${inCart[it.key]}</span>` : ''}<button class="add" data-add="${it.key}" aria-label="Hinzufügen">+</button></div>`}
+        </div>`)}`)}`
+      : html`<div class="empty">${stale.length ? 'Speisekarte wird geladen …' : 'Keine Speisekarte vorhanden.'}</div>`}`);
+  bindFavs();
+  view.querySelectorAll('[data-jump]').forEach((a) => { a.onclick = (e) => { e.preventDefault(); document.getElementById(a.dataset.jump)?.scrollIntoView({ behavior: 'smooth' }); }; });
+  view.querySelectorAll('[data-add]').forEach((b) => { b.onclick = () => addToCart(r, b.dataset.add); });
+  view.querySelectorAll('[data-link]').forEach((b) => { b.onclick = () => addLink(r, b.dataset.link); });
+}
+
+function compareCol(r, p) {
+  const v = r.venues[p];
+  if (!v) return html`<div class="pcol ${p}"><div class="t">${PNAME[p]}</div><div class="l">nicht verknüpft</div><button class="link" data-link="${p}">Link einfügen</button></div>`;
+  const fee = v.pricing ? feeFor(v, v.min_order_cents || 1500) : v.delivery_fee_cents;
+  return html`<div class="pcol ${p}"><div class="t">${PNAME[p]}</div>
+    ${v.menu_at ? html`<div>${v.eta_min ? `${v.eta_min} Min.` : ''}</div>
+      <div class="l">Min. ${cents(v.min_order_cents)}</div><div class="l">Gebühr ${fee != null ? `ab ${cents(fee)}` : '–'}</div>`
+      : html`<div class="l">${p === 'wolt' ? 'lädt …' : 'Auswertung folgt'}</div>`}
+    <a class="link small" style="color:var(--accent);font-weight:600" href="${safeUrl(v.url)}" target="_blank" rel="noopener">Öffnen</a></div>`;
+}
+
+async function addLink(r, p) {
+  const u = prompt(`${PNAME[p]}-Link zu „${r.name}“ einfügen (in der App: Teilen › Link kopieren):`);
+  if (!u) return;
+  let url; try { url = new URL(u.trim()); } catch { return toast('Kein gültiger Link'); }
+  const host = url.hostname.toLowerCase();
+  const ok = p === 'lieferando' ? host.endsWith('lieferando.de') : p === 'ubereats' ? host.endsWith('ubereats.com') : host.endsWith('wolt.com');
+  if (!ok) return toast(`Das ist kein ${PNAME[p]}-Link`);
+  const slug = url.pathname.split('/').filter(Boolean).pop();
+  const gid = Object.values(r.venues)[0]?.group_id;
+  const { error } = await sb.from('lr_venues').upsert({ household_id: household, group_id: gid, platform: p, slug, url: url.origin + url.pathname, name: r.name }, { onConflict: 'household_id,platform,slug' });
+  if (error) return toast('Speichern fehlgeschlagen');
+  await request('menu', p, p === 'wolt' ? slug : url.origin + url.pathname);
+  toast('Verknüpft – Station lädt die Seite');
+  await loadRestaurants(true); renderVenue(r.id);
+}
+
+// ---------- Warenkorb ----------
+function addToCart(r, k) {
+  if (cart && cart.group !== r.id && Object.keys(cart.lines).length) {
+    if (!confirm(`Warenkorb von „${cart.name}“ leeren und bei „${r.name}“ neu anfangen?`)) return;
+    cart = null;
+  }
+  cart ||= { group: r.id, name: r.name, lines: {} };
+  cart.lines[k] = (cart.lines[k] || 0) + 1;
+  saveCart(); renderVenue(r.id);
+}
+
+/** Gebühren für einen Warenkorbwert; Wolt: Liefergebühr (base) + Service/Kleinbestellung je Bereich (a + b·Warenkorb).
+ *  Aktion „Lieferung gratis/günstiger“ wirkt nur auf die Liefergebühr. */
+function feeFor(v, subtotal, deliveryPromo = null) {
+  const pr = v.pricing;
+  if (!pr) return v.delivery_fee_cents ?? null;
+  let base = pr.base || 0;
+  if (deliveryPromo) base = deliveryPromo.percent ? Math.round(base * (1 - deliveryPromo.percent / 100)) : Math.max(0, base - (deliveryPromo.amount_cents || 0));
+  const rg = (pr.ranges || []).find((x) => subtotal >= x.min && (x.max === 0 || subtotal < x.max));
+  return base + (rg ? Math.max(0, rg.a + (rg.b === -1 ? -subtotal : Math.round(rg.b * subtotal))) : 0);
+}
+
+function offerFor(r, p, menu) {
+  const v = r.venues[p];
+  if (!v) return null;
+  let subtotal = 0, count = 0; const missing = [];
+  for (const [k, q] of Object.entries(cart.lines)) {
+    const it = menu.find((i) => i.key === k); const x = it?.prices[p];
+    if (!x) { missing.push(it?.name || k); continue; }
+    subtotal += x.price * q; count += q;
+  }
+  if (!count) return { p, v, missing, empty: true };
+  const promos = (v.promos || []).filter((x) => !x.plus && subtotal >= (x.min_cents || 0));
+  let discount = 0, label = null;
+  for (const x of promos.filter((x) => x.kind === 'basket')) {
+    const d = x.amount_cents ?? Math.round((x.percent || 0) / 100 * subtotal);
+    if (d > discount) { discount = d; label = promoShort(x); }
+  }
+  const fee = feeFor(v, subtotal, promos.find((x) => x.kind === 'delivery'));
+  const belowMin = !v.small_order_fee && v.min_order_cents && subtotal < v.min_order_cents;
+  const savedItems = Object.entries(cart.lines).reduce((s, [k, q]) => { const x = menu.find((i) => i.key === k)?.prices[p]; return s + (x?.orig ? (x.orig - x.price) * q : 0); }, 0);
+  return { p, v, subtotal, fee, discount, label, missing, belowMin, savedItems, total: subtotal + (fee || 0) - discount, feeUnknown: fee == null };
+}
+
+async function renderCart() {
+  if (!cart || !Object.keys(cart.lines).length) return render(html`<h1>Warenkorb</h1><div class="empty">Noch leer. Öffne ein Restaurant und tippe auf +.</div>`);
+  const map = await loadRestaurants();
+  const r = map.get(cart.group);
+  if (!r) { cart = null; saveCart(); return renderCart(); }
+  const menu = menuCache[r.id] || await loadMenu(r);
+  const offers = PLATFORMS.map((p) => offerFor(r, p, menu)).filter(Boolean);
+  const valid = offers.filter((o) => !o.empty && !o.missing.length && !o.belowMin);
+  const best = valid.sort((a, b) => a.total - b.total)[0];
+  const lines = Object.entries(cart.lines).map(([k, q]) => ({ k, q, it: menu.find((i) => i.key === k) }));
+  render(html`
+    <h1>Warenkorb</h1><a class="muted" href="#/v/${r.id}">${r.name} ›</a>
+    <div class="panel" style="margin-top:12px">${lines.map(({ k, q, it }) => html`<div class="cline"><div class="n">${it?.name || k}</div>
+      <div class="stepper"><button data-dec="${k}">−</button><b>${q}</b><button data-inc="${k}">+</button></div></div>`)}</div>
+    <h2>Wo lohnt es sich?</h2>
+    <div class="grid">${PLATFORMS.map((p) => offers.find((o) => o.p === p)).map((o, i) => !o ? html`<div class="offer ${PLATFORMS[i]}"><div class="head"><b>${PNAME[PLATFORMS[i]]}</b></div><div class="muted small">Nicht verknüpft – im Restaurant „Link einfügen“.</div></div>`
+      : o.empty ? html`<div class="offer ${o.p}"><div class="head"><b>${PNAME[o.p]}</b></div><div class="muted small">${o.v.menu_at ? 'Keins der Gerichte gefunden.' : 'Speisekarte noch nicht ausgewertet.'}</div></div>`
+      : html`<div class="offer ${o.p} ${best === o ? 'best' : ''}">
+        <div class="head"><b>${PNAME[o.p]}</b>${best === o ? html`<span class="badge good">Am günstigsten</span>` : ''}<span class="spacer"></span><span class="total">${cents(o.total)}</span></div>
+        <table><tr><td>Gerichte</td><td>${cents(o.subtotal)}</td></tr>
+          ${o.savedItems ? html`<tr><td class="minus">davon schon reduziert</td><td class="minus">−${cents(o.savedItems)}</td></tr>` : ''}
+          <tr><td>Liefer- &amp; Servicegebühr</td><td>${o.feeUnknown ? 'unbekannt' : cents(o.fee)}</td></tr>
+          ${o.discount ? html`<tr><td class="minus">Aktion ${o.label}</td><td class="minus">−${cents(o.discount)}</td></tr>` : ''}</table>
+        ${o.missing.length ? html`<div class="note">Nicht im Angebot: ${o.missing.join(', ')}</div>` : ''}
+        ${o.belowMin ? html`<div class="note">Mindestbestellwert ${cents(o.v.min_order_cents)} nicht erreicht</div>` : ''}
+        ${best && best !== o && !o.missing.length ? html`<div class="muted small" style="margin-top:6px">${cents(o.total - best.total)} teurer</div>` : ''}
+        <a class="btn ${best === o ? 'accent' : 'ghost'} full" href="${safeUrl(o.v.url)}" target="_blank" rel="noopener">Bei ${PNAME[o.p]} bestellen</a></div>`)}</div>
+    <p class="note">Persönliche Gutscheine und Abos (Wolt+, Uber One, Prime) sind nicht eingerechnet. Den Warenkorb stellst du in der App des Dienstes noch einmal zusammen.</p>
+    <button class="btn ghost full" id="clear">Warenkorb leeren</button>`);
+  view.querySelectorAll('[data-inc]').forEach((b) => { b.onclick = () => { cart.lines[b.dataset.inc]++; saveCart(); renderCart(); }; });
+  view.querySelectorAll('[data-dec]').forEach((b) => { b.onclick = () => { const k = b.dataset.dec; if (--cart.lines[k] <= 0) delete cart.lines[k]; saveCart(); renderCart(); }; });
+  document.getElementById('clear').onclick = () => { cart = null; saveCart(); renderCart(); };
+}
+
+function updateCartUi() {
+  const n = cart ? Object.values(cart.lines).reduce((a, b) => a + b, 0) : 0;
+  const badge = document.getElementById('cartBadge');
+  badge.hidden = !n; badge.textContent = n;
+  const onCart = (location.hash || '').startsWith('#/cart');
+  cartbar.hidden = !n || onCart || !session;
+  if (n) cartbar.innerHTML = String(html`<span class="c">${n}</span><span>Warenkorb · ${cart.name}</span><span class="spacer"></span><span>Preise vergleichen ›</span>`);
+}
+
+// ---------- Favoriten ----------
+async function renderFavs() {
+  const map = await loadRestaurants();
+  const favs = [...map.values()].filter((r) => r.favorite).sort((a, b) => Number(hasDeal(b)) - Number(hasDeal(a)));
+  render(html`<h1>Favoriten</h1>
+    ${favs.length ? html`<div class="grid">${favs.map(venueCard)}</div>
+      <p class="note">Die Station prüft deine Favoriten zweimal am Tag auf Aktionen und reduzierte Gerichte.</p>`
+      : html`<div class="empty">Noch keine Favoriten. Tippe bei einem Restaurant auf das Herz.</div>`}`);
+  bindFavs();
+}
