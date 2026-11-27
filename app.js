@@ -99,7 +99,7 @@ function renderLogin() {
 async function loadRestaurants(force = false) {
   if (restaurants && !force && Date.now() - loadedAt < 60_000) return restaurants;
   const [{ data: venues }, { data: deals }, { data: setting }] = await Promise.all([
-    sb.from('lr_venues').select('id,group_id,platform,slug,url,name,cuisine,image_url,rating,rating_count,price_range,eta_min,delivery_fee_cents,min_order_cents,small_order_fee,pricing,promos,badges,sections,online,menu_at,seen_at,lr_groups(id,name,favorite)').eq('household_id', household).limit(2000),
+    sb.from('lr_venues').select('id,created_at,group_id,platform,slug,url,name,cuisine,image_url,rating,rating_count,price_range,eta_min,delivery_fee_cents,min_order_cents,small_order_fee,pricing,promos,badges,sections,online,menu_at,seen_at,lr_groups(id,name,favorite)').eq('household_id', household).limit(2000),
     sb.from('lr_items').select('venue_id,name,price_cents,original_price_cents').eq('household_id', household).not('original_price_cents', 'is', null).limit(2000),
     sb.from('lr_settings').select('address,lat,discover_at,subscriptions').eq('household_id', household).maybeSingle(),
   ]);
@@ -224,10 +224,12 @@ async function renderDiscover() {
     <h2>${browsing ? 'Alle Restaurants' : `${list.length} Treffer`}</h2>
     <div class="grid">${byRating.map(venueCard)}</div>
     ${!list.length ? html`<div class="empty">Nichts gefunden.</div>` : ''}
+    <button class="btn ghost full" id="addlink">Restaurant nicht dabei? Per Link hinzufügen</button>
     <p class="note">Stand der Restaurantliste: ${ago(lastSeen)}. Preise und Aktionen lädt die Station, sobald du ein Restaurant öffnest.</p>`);
   const qi = document.getElementById('q');
   qi.oninput = () => { filter.q = qi.value; clearTimeout(qi.t); qi.t = setTimeout(() => { renderDiscover().then(() => { const n = document.getElementById('q'); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }); }, 250); };
   view.querySelectorAll('[data-c]').forEach((b) => { b.onclick = () => { filter.cuisine = filter.cuisine === b.dataset.c ? null : b.dataset.c; renderDiscover(); }; });
+  document.getElementById('addlink').onclick = addByLink;
   document.getElementById('refresh').onclick = async () => { await request('discover', 'wolt', ''); toast('Station lädt die Umgebung neu …'); };
   document.getElementById('addr').onclick = async () => {
     const a = prompt('Lieferadresse (Straße Nr., PLZ Ort):', delivery?.address || '');
@@ -264,7 +266,7 @@ async function renderVenue(gid) {
   const r = map.get(gid);
   if (!r) return render(html`<div class="empty">Restaurant nicht gefunden.</div>`);
   const stale = Object.values(r.venues).filter((v) => !v.menu_at || Date.now() - new Date(v.menu_at) > 3 * 3600_000);
-  const loadingMenu = stale.filter((v) => v.platform === 'wolt' || v.menu_at);
+  const loadingMenu = stale.filter((v) => v.platform === 'wolt' || v.menu_at || Date.now() - new Date(v.created_at) < 10 * 60_000);
   for (const v of stale) await request('menu', v.platform, v.platform === 'wolt' ? v.slug : v.url);
   const menu = menuCache[gid]?.length ? menuCache[gid] : await loadMenu(r);
   const cats = [...new Set(menu.map((i) => i.category || 'Weitere'))];
@@ -469,4 +471,32 @@ async function renderSettings() {
     loadRestaurants(true).then(renderSettings);
   };
   document.getElementById('logout').onclick = async () => { await sb.auth.signOut(); location.hash = '#/'; };
+}
+
+
+/** Restaurant, das es (noch) nicht bei Wolt gibt: Link aus Lieferando/Uber Eats/Wolt → eigenes Restaurant, Station lädt die Karte */
+function platformOf(url) {
+  const h = url.hostname.toLowerCase();
+  return h.endsWith('lieferando.de') ? 'lieferando' : h.endsWith('ubereats.com') ? 'ubereats' : h.endsWith('wolt.com') ? 'wolt' : null;
+}
+async function addByLink() {
+  const u = prompt('Link zum Restaurant einfügen (Lieferando, Uber Eats oder Wolt – in der App: Teilen › Link kopieren):');
+  if (!u) return;
+  let url; try { url = new URL(u.trim().match(/https?:\/\/\S+/)?.[0] || u.trim()); } catch { return toast('Kein gültiger Link'); }
+  const p = platformOf(url);
+  if (!p) return toast('Nur Links von Lieferando, Uber Eats oder Wolt');
+  const parts = url.pathname.split('/').filter(Boolean);
+  const slug = parts[parts.length - 1];
+  // Vorläufiger Name aus dem Link (Uber Eats: …/store/<name>/<id>), die Station übernimmt den echten Namen von der Seite
+  const nameSlug = p === 'ubereats' && parts.length >= 2 ? parts[parts.length - 2] : slug;
+  const name = decodeURIComponent(nameSlug).replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  const clean = url.origin + url.pathname;
+  const { data: g, error: e1 } = await sb.from('lr_groups').upsert({ household_id: household, name, key: key(name) }, { onConflict: 'household_id,key' }).select('id').single();
+  if (e1 || !g) return toast('Speichern fehlgeschlagen');
+  const { error: e2 } = await sb.from('lr_venues').upsert({ household_id: household, group_id: g.id, platform: p, slug, url: clean, name }, { onConflict: 'household_id,platform,slug' });
+  if (e2) return toast('Speichern fehlgeschlagen');
+  await sb.from('lr_requests').insert({ household_id: household, kind: 'menu', platform: p, target: p === 'wolt' ? slug : clean });
+  toast('Hinzugefügt – Station lädt die Speisekarte');
+  await loadRestaurants(true);
+  location.hash = `#/v/${g.id}`;
 }

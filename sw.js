@@ -1,5 +1,5 @@
 // Service Worker: Oberfläche offline verfügbar (Daten kommen immer frisch aus Supabase)
-const CACHE = 'lr-202611271741';
+const CACHE = 'lr-202611271745';
 const FILES = ['./', 'index.html', 'app.js', 'styles.css', 'vendor/supabase.js', 'manifest.webmanifest'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => {
