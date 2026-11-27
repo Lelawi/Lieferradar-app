@@ -330,7 +330,7 @@ async function renderVenue(gid) {
     <h1 style="margin-top:14px">${r.name}</h1>
     <div class="muted small">${r.rating ? `★ ${(Number(r.rating) / 2).toFixed(1).replace('.', ',')} (${r.ratingCount || 0}) · ` : ''}${r.cuisine.join(', ')}</div>
     <div class="compare">${PLATFORMS.map((p) => compareCol(r, p))}</div>
-    ${(r.promos?.length || r.itemDeals.length) ? html`<div class="deals">${[...(r.promos || [])].sort((a, b) => Number(!!a.general) - Number(!!b.general)).map((p) => html`<div class="deal"><b>${PNAME[p.platform]}</b><span>${promoShort(p)}${p.plus ? ' · nur mit Wolt+' : ''}${p.general ? ' · vermutlich nur für Neukunden, nicht eingerechnet' : ''}</span></div>`)}</div>` : ''}
+    ${promoChips(r, dealItems.length)}
     ${loadingMenu.length ? html`<div class="note"><span class="spinner" style="display:inline-block;vertical-align:middle;margin-right:6px"></span>Station holt gerade aktuelle Preise …</div>` : ''}
     ${menu.length ? html`<div class="cats">${cats.map((c, i) => html`<a class="chip" href="#cat${i}" data-jump="cat${i}">${c}</a>`)}</div>
       ${cats.map((c, i) => html`<h3 id="cat${i}">${c}</h3>${inCat(c).map((it) => html`
@@ -342,7 +342,30 @@ async function renderVenue(gid) {
   bindFavs();
   view.querySelectorAll('[data-jump]').forEach((a) => { a.onclick = (e) => { e.preventDefault(); document.getElementById(a.dataset.jump)?.scrollIntoView({ behavior: 'smooth' }); }; });
   view.querySelectorAll('[data-add]').forEach((b) => { b.onclick = () => addToCart(r, b.dataset.add); });
+  view.querySelectorAll('[data-info]').forEach((b) => { b.onclick = () => toast(b.dataset.info); });
   view.querySelectorAll('[data-link]').forEach((b) => { b.onclick = () => addLink(r, b.dataset.link); });
+}
+
+/** Aktionen als kompakte Chips: Gerichts-Aktionen stehen als Gerichte unter „Angebote“ (Chip springt dorthin),
+ *  Warenkorb-/Liefer-Aktionen als Hinweis; Neukunden-Gutscheine nur als ein grauer Sammel-Chip */
+function promoChips(r, hasDealItems) {
+  const seen = new Set();
+  const list = (r.promos || []).filter((p) => !p.general && p.text !== 'Stempelkarte').filter((p) => {
+    const k = `${p.platform}|${promoShort(p)}`; if (seen.has(k)) return false; seen.add(k); return true;
+  });
+  const general = (r.promos || []).filter((p) => p.general).length;
+  if (!list.length && !general && !r.itemDeals.length) return '';
+  const chip = (p) => {
+    const itemDeal = (p.kind === 'free_items' || p.kind === 'item');
+    const label = p.kind === 'delivery' ? promoShort(p).replace(' Lieferung', '') + ' Liefergebühr'.replace(/^/, '') : promoShort(p);
+    return html`<button class="chip dealchip" ${itemDeal && hasDealItems ? raw('data-jump="cat0"') : raw(`data-info="${esc(p.text)}"`)}>
+      <b class="plat ${p.platform}">${PSHORT[p.platform]}</b> ${p.kind === 'delivery' ? `Lieferung ${promoShort(p).replace(' Lieferung', '')}` : label}${p.plus ? ' · Wolt+' : ''}</button>`;
+  };
+  return html`<div class="chips dealchips">
+    ${r.itemDeals.length && hasDealItems ? html`<button class="chip dealchip" data-jump="cat0">🔥 ${r.itemDeals.length} Gericht${r.itemDeals.length > 1 ? 'e' : ''} reduziert</button>` : ''}
+    ${list.map(chip)}
+    ${general ? html`<button class="chip dealchip muted" data-info="Gutscheine für Neukunden – gelten für euch nicht und sind nicht eingerechnet.">+${general} Neukunden-Gutschein${general > 1 ? 'e' : ''}</button>` : ''}
+  </div>`;
 }
 
 function compareCol(r, p) {
