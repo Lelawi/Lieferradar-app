@@ -122,23 +122,39 @@ async function loadRestaurants(force = false) {
     r.current = r.current || v.platform !== 'wolt' || !v.seen_at || new Date(v.seen_at) >= lastSeen - 2 * 3600_000;
     map.set(gid, r);
   }
-  // Gleiche Aktion bei vielen Restaurants = Angebot für Gäste/Neukunden (die Station lädt ohne euer Konto) → nur Hinweis
+  // Neukunden-Aktion (Wolt schreibt „For new users …“ dazu) gilt für euch nicht → nur Hinweis. Ältere Einträge ohne das
+  // Feld: gleiche Aktion bei sehr vielen Restaurants = Angebot für Gäste
   const withPromos = (venues || []).filter((v) => v.menu_at && v.platform === 'wolt');
   const count = {};
   for (const v of withPromos) for (const p of v.promos || []) count[p.text] = (count[p.text] || 0) + 1;
-  for (const r of map.values()) for (const p of r.promos || []) p.general = withPromos.length >= 2 && count[p.text] >= Math.max(2, withPromos.length * 0.5);
-  for (const v of venues || []) for (const p of v.promos || []) p.general = withPromos.length >= 2 && count[p.text] >= Math.max(2, withPromos.length * 0.5);
+  const isGeneral = (p) => p.new_user ?? (withPromos.length >= 2 && count[p.text] >= Math.max(2, withPromos.length * 0.5));
+  for (const r of map.values()) for (const p of r.promos || []) p.general = isGeneral(p);
+  for (const v of venues || []) for (const p of v.promos || []) p.general = isGeneral(p);
+  // Namen der Gerichte zu Aktionen („2 für 1: Big Rösti“)
+  const ext = [...new Set((venues || []).flatMap((v) => (v.promos || []).flatMap((p) => p.items || [])))];
+  if (ext.length) {
+    const { data: named } = await sb.from('lr_items').select('venue_id,ext_id,name').eq('household_id', household).in('ext_id', ext.slice(0, 300));
+    const nameOf = new Map((named || []).map((n) => [`${n.venue_id}|${n.ext_id}`, n.name]));
+    for (const r of map.values()) for (const p of r.promos || []) {
+      const vid = r.venues[p.platform]?.id;
+      p.itemNames = (p.items || []).map((x) => nameOf.get(`${vid}|${x}`)).filter(Boolean);
+    }
+  }
   restaurants = map; loadedAt = Date.now();
   return map;
 }
 const hasDeal = (r) => (r.promos || []).some((p) => !p.plus && !p.general) || r.itemDeals.length > 0;
 function dealText(r) {
-  const p = (r.promos || []).find((x) => !x.plus && !x.general && x.kind === 'basket') || (r.promos || []).find((x) => !x.plus && !x.general);
+  const ok = (r.promos || []).filter((x) => !x.plus && !x.general);
+  const p = ok.find((x) => x.kind === 'free_items') || ok.find((x) => x.kind === 'item') || ok.find((x) => x.kind === 'basket') || ok[0];
   if (p) return promoShort(p);
   if (r.itemDeals.length) return `${r.itemDeals.length} Gericht${r.itemDeals.length > 1 ? 'e' : ''} reduziert`;
   return null;
 }
 function promoShort(p) {
+  const names = p.itemNames?.length ? `: ${p.itemNames.slice(0, 3).join(', ')}${p.itemNames.length > 3 ? ' …' : ''}` : '';
+  if (p.kind === 'free_items') return `${(p.buy || 1) + (p.get || 1)} für ${p.buy || 1}${names}${p.max_uses === 1 ? ' (1× je Bestellung)' : ''}`;
+  if (p.kind === 'item') return `${p.percent ? `−${Math.round(p.percent)} %` : p.amount_cents != null ? `−${cents(p.amount_cents)}` : p.text}${names || ' auf ausgewählte Gerichte'}`;
   const what = p.kind === 'delivery' ? 'Lieferung' : '';
   const val = p.amount_cents != null ? (p.kind === 'delivery' && p.amount_cents === 0 ? '0 €' : `−${cents(p.amount_cents)}`) : p.percent ? `−${Math.round(p.percent)} %` : '';
   const min = p.min_cents ? ` ab ${cents(p.min_cents)}` : '';
@@ -277,7 +293,7 @@ async function loadMenu(r) {
   for (const it of data || []) {
     const p = byVenue[it.venue_id];
     const e = items.get(it.key) || { key: it.key, name: it.name, description: it.description, category: it.category, position: it.position, image: it.image_url, prices: {} };
-    e.prices[p] = { price: it.price_cents, orig: it.original_price_cents, plus: it.plus_only };
+    e.prices[p] = { price: it.price_cents, orig: it.original_price_cents, plus: it.plus_only, ext: it.ext_id };
     if (p === 'wolt' || !e.category) { e.category = it.category || e.category; e.position = Math.min(e.position, it.position ?? 9999); }
     e.image ||= it.image_url; e.description ||= it.description;
     items.set(it.key, e);
@@ -299,7 +315,9 @@ async function renderVenue(gid) {
   const priceRow = (it) => {
     const avail = PLATFORMS.filter((p) => it.prices[p]);
     const best = Math.min(...avail.map((p) => it.prices[p].price));
-    return html`<div class="prices">${avail.map((p) => { const x = it.prices[p]; return html`<span class="pp ${p} ${avail.length > 1 && x.price === best ? 'best' : ''}"><i>${PSHORT[p]}</i>${cents(x.price)}${x.orig ? html`<s>${cents(x.orig)}</s>` : ''}${x.plus ? ' (Wolt+)' : ''}</span>`; })}</div>`;
+    const tags = avail.flatMap((p) => (r.promos || []).filter((x) => x.platform === p && !x.general && x.items?.includes(it.prices[p].ext))
+      .map((x) => `${PSHORT[p]}: ${x.kind === 'free_items' ? `${(x.buy || 1) + (x.get || 1)} für ${x.buy || 1}` : x.percent ? `−${Math.round(x.percent)} %` : 'Aktion'}`));
+    return html`<div class="prices">${avail.map((p) => { const x = it.prices[p]; return html`<span class="pp ${p} ${avail.length > 1 && x.price === best ? 'best' : ''}"><i>${PSHORT[p]}</i>${cents(x.price)}${x.orig ? html`<s>${cents(x.orig)}</s>` : ''}${x.plus ? ' (Wolt+)' : ''}</span>`; })}${tags.map((t) => html`<span class="badge">${t}</span>`)}</div>`;
   };
   render(html`
     <div class="hero" style="${bg(r.image)}"><a class="back" href="#/">${ICON.back}</a><button class="heart ${r.favorite ? 'on' : ''}" data-fav="${r.id}">${ICON.heart}</button></div>
@@ -400,12 +418,27 @@ function offerFor(r, p, menu) {
     const d = x.amount_cents ?? Math.round((x.percent || 0) / 100 * subtotal);
     if (d > discount) { discount = d; label = promoShort(x); }
   }
+  // Gerichts-Aktionen: „x für y“ (je volle Gruppe y gratis, höchstens max_uses) und Rabatt auf bestimmte Gerichte
+  const itemDeals = [];
+  for (const x of promos.filter((x) => (x.kind === 'free_items' || x.kind === 'item') && x.items?.length)) {
+    let d = 0;
+    for (const [k, q] of Object.entries(cart.lines)) {
+      const pr = menu.find((i) => i.key === k)?.prices[p];
+      if (!pr || !x.items.includes(pr.ext)) continue;
+      if (x.kind === 'free_items') {
+        const groups = Math.floor(q / ((x.buy || 1) + (x.get || 1)));
+        d += Math.min(groups, x.max_uses || groups) * (x.get || 1) * pr.price;
+      } else d += (x.percent ? Math.round(pr.price * x.percent / 100) : Math.min(pr.price, x.amount_cents || 0)) * q;
+    }
+    if (d > 0) itemDeals.push({ label: promoShort(x), amount: d });
+  }
+  const itemDiscount = itemDeals.reduce((a, b) => a + b.amount, 0);
   const dpromo = promos.find((x) => x.kind === 'delivery');
   const parts = feeParts(v, subtotal, dpromo);
   const fee = feeFor(v, subtotal, dpromo);
   const belowMin = !v.small_order_fee && v.min_order_cents && subtotal < v.min_order_cents;
   const savedItems = Object.entries(cart.lines).reduce((s, [k, q]) => { const x = menu.find((i) => i.key === k)?.prices[p]; return s + (x?.orig ? (x.orig - x.price) * q : 0); }, 0);
-  return { p, v, subtotal, fee, parts, sub: hasSub(p) && subtotal >= SUB_MIN, discount, label, missing, belowMin, savedItems, total: subtotal + (fee || 0) - discount, feeUnknown: fee == null };
+  return { p, v, subtotal, fee, parts, sub: hasSub(p) && subtotal >= SUB_MIN, discount, label, itemDeals, missing, belowMin, savedItems, total: subtotal + (fee || 0) - discount - itemDiscount, feeUnknown: fee == null };
 }
 
 async function renderCart() {
@@ -429,6 +462,7 @@ async function renderCart() {
         <div class="head"><b>${PNAME[o.p]}</b>${best === o ? html`<span class="badge good">Am günstigsten</span>` : ''}<span class="spacer"></span><span class="total">${cents(o.total)}</span></div>
         <table><tr><td>Gerichte</td><td>${cents(o.subtotal)}</td></tr>
           ${o.savedItems ? html`<tr><td class="minus">davon schon reduziert</td><td class="minus">−${cents(o.savedItems)}</td></tr>` : ''}
+          ${(o.itemDeals || []).map((d) => html`<tr><td class="minus">Aktion ${d.label}</td><td class="minus">−${cents(d.amount)}</td></tr>`)}
           ${o.parts?.service != null ? html`<tr><td>Liefergebühr${o.sub ? html` <span class="minus">(${SUB_NAME[SUBS[o.p]]})</span>` : ''}</td><td>${cents(o.parts.delivery)}</td></tr>
             <tr><td>Service-/Kleinbestellgebühr</td><td>${cents(o.parts.service)}</td></tr>`
             : html`<tr><td>Gebühren${o.sub ? html` <span class="minus">(${SUB_NAME[SUBS[o.p]]}: Lieferung 0 €)</span>` : ''}</td><td>${o.feeUnknown ? 'unbekannt' : cents(o.fee)}</td></tr>`}
