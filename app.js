@@ -35,6 +35,7 @@ const ICON = {
   heart: raw('<svg viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg>'),
   refresh: raw('<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg>'),
   search: raw('<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>'),
+  gear: raw('<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>'),
 };
 
 // ---------- Zustand ----------
@@ -78,6 +79,7 @@ async function route() {
   if (m) { setTab('discover'); return renderVenue(m[1]); }
   if (h.startsWith('#/favs')) { setTab('favs'); return renderFavs(); }
   if (h.startsWith('#/cart')) { setTab('cart'); return renderCart(); }
+  if (h.startsWith('#/settings')) { setTab('discover'); return renderSettings(); }
   setTab('discover'); return renderDiscover();
 }
 
@@ -99,7 +101,7 @@ async function loadRestaurants(force = false) {
   const [{ data: venues }, { data: deals }, { data: setting }] = await Promise.all([
     sb.from('lr_venues').select('id,group_id,platform,slug,url,name,cuisine,image_url,rating,rating_count,price_range,eta_min,delivery_fee_cents,min_order_cents,small_order_fee,pricing,promos,badges,sections,online,menu_at,seen_at,lr_groups(id,name,favorite)').eq('household_id', household).limit(2000),
     sb.from('lr_items').select('venue_id,name,price_cents,original_price_cents').eq('household_id', household).not('original_price_cents', 'is', null).limit(2000),
-    sb.from('lr_settings').select('address,lat,discover_at').eq('household_id', household).maybeSingle(),
+    sb.from('lr_settings').select('address,lat,discover_at,subscriptions').eq('household_id', household).maybeSingle(),
   ]);
   delivery = setting;
   // Nur Restaurants, die beim letzten Umgebungs-Abruf dabei waren (nach Adresswechsel fallen alte weg); Favoriten bleiben
@@ -212,7 +214,8 @@ async function renderDiscover() {
   const lastSeen = Math.max(...all.map((r) => new Date(Object.values(r.venues)[0]?.seen_at || 0)));
   render(html`
     <div class="top"><div><button class="where" id="addr" style="padding:0;text-align:left">Liefern nach <b>${delivery?.address || 'Zuhause'}</b> ›</button><h1 style="margin:0">Entdecken</h1></div><span class="spacer"></span>
-      <button class="iconbtn" id="refresh" aria-label="Neu laden">${ICON.refresh}</button></div>
+      <button class="iconbtn" id="refresh" aria-label="Neu laden">${ICON.refresh}</button>
+      <a class="iconbtn" href="#/settings" aria-label="Einstellungen">${ICON.gear}</a></div>
     <label class="search">${ICON.search}<input id="q" type="search" placeholder="Restaurant oder Küche suchen" value="${filter.q}" autocomplete="off"></label>
     <div class="chips">${cuisines.map((c) => html`<button class="chip ${filter.cuisine === c ? 'on' : ''}" data-c="${c}">${c}</button>`)}</div>
     ${favs.length ? html`<h2>Deine Favoriten</h2><div class="rail">${favs.map(venueCard)}</div>` : ''}
@@ -331,13 +334,27 @@ function addToCart(r, k) {
 
 /** Gebühren für einen Warenkorbwert; Wolt: Liefergebühr (base) + Service/Kleinbestellung je Bereich (a + b·Warenkorb).
  *  Aktion „Lieferung gratis/günstiger“ wirkt nur auf die Liefergebühr. */
-function feeFor(v, subtotal, deliveryPromo = null) {
+const SUBS = { wolt: 'wolt_plus', ubereats: 'uber_one', lieferando: 'lieferando_plus' };
+const SUB_NAME = { wolt_plus: 'Wolt+', uber_one: 'Uber One', lieferando_plus: 'Lieferando Plus / Amazon Prime' };
+const SUB_MIN = 1500;   // Gratis-Lieferung mit Abo ab 15 € Bestellwert (bei allen drei üblich)
+const hasSub = (p) => (delivery?.subscriptions || []).includes(SUBS[p]);
+
+/** Gebühren für einen Warenkorbwert → { delivery, service } in Cent (null = unbekannt).
+ *  Wolt: Liefergebühr = base, Service/Kleinbestellung je Bereich (a + b·Warenkorb). Aktion „Lieferung gratis“ und Abo
+ *  (ab 15 €) wirken nur auf die Liefergebühr. */
+function feeParts(v, subtotal, deliveryPromo = null) {
   const pr = v.pricing;
-  if (!pr) return v.delivery_fee_cents ?? null;
+  if (!pr) return { delivery: v.delivery_fee_cents ?? null, service: null };
   let base = pr.base || 0;
   if (deliveryPromo) base = deliveryPromo.percent ? Math.round(base * (1 - deliveryPromo.percent / 100)) : Math.max(0, base - (deliveryPromo.amount_cents || 0));
+  if (hasSub(v.platform) && subtotal >= SUB_MIN) base = 0;
   const rg = (pr.ranges || []).find((x) => subtotal >= x.min && (x.max === 0 || subtotal < x.max));
-  return base + (rg ? Math.max(0, rg.a + (rg.b === -1 ? -subtotal : Math.round(rg.b * subtotal))) : 0);
+  return { delivery: base, service: rg ? Math.max(0, rg.a + (rg.b === -1 ? -subtotal : Math.round(rg.b * subtotal))) : 0 };
+}
+function feeFor(v, subtotal, deliveryPromo = null) {
+  const f = feeParts(v, subtotal, deliveryPromo);
+  if (f.delivery == null && f.service == null) return hasSub(v.platform) && subtotal >= SUB_MIN ? 0 : null;
+  return (f.delivery || 0) + (f.service || 0);
 }
 
 function offerFor(r, p, menu) {
@@ -356,10 +373,12 @@ function offerFor(r, p, menu) {
     const d = x.amount_cents ?? Math.round((x.percent || 0) / 100 * subtotal);
     if (d > discount) { discount = d; label = promoShort(x); }
   }
-  const fee = feeFor(v, subtotal, promos.find((x) => x.kind === 'delivery'));
+  const dpromo = promos.find((x) => x.kind === 'delivery');
+  const parts = feeParts(v, subtotal, dpromo);
+  const fee = feeFor(v, subtotal, dpromo);
   const belowMin = !v.small_order_fee && v.min_order_cents && subtotal < v.min_order_cents;
   const savedItems = Object.entries(cart.lines).reduce((s, [k, q]) => { const x = menu.find((i) => i.key === k)?.prices[p]; return s + (x?.orig ? (x.orig - x.price) * q : 0); }, 0);
-  return { p, v, subtotal, fee, discount, label, missing, belowMin, savedItems, total: subtotal + (fee || 0) - discount, feeUnknown: fee == null };
+  return { p, v, subtotal, fee, parts, sub: hasSub(p) && subtotal >= SUB_MIN, discount, label, missing, belowMin, savedItems, total: subtotal + (fee || 0) - discount, feeUnknown: fee == null };
 }
 
 async function renderCart() {
@@ -383,7 +402,9 @@ async function renderCart() {
         <div class="head"><b>${PNAME[o.p]}</b>${best === o ? html`<span class="badge good">Am günstigsten</span>` : ''}<span class="spacer"></span><span class="total">${cents(o.total)}</span></div>
         <table><tr><td>Gerichte</td><td>${cents(o.subtotal)}</td></tr>
           ${o.savedItems ? html`<tr><td class="minus">davon schon reduziert</td><td class="minus">−${cents(o.savedItems)}</td></tr>` : ''}
-          <tr><td>Liefer- &amp; Servicegebühr</td><td>${o.feeUnknown ? 'unbekannt' : cents(o.fee)}</td></tr>
+          ${o.parts?.service != null ? html`<tr><td>Liefergebühr${o.sub ? html` <span class="minus">(${SUB_NAME[SUBS[o.p]]})</span>` : ''}</td><td>${cents(o.parts.delivery)}</td></tr>
+            <tr><td>Service-/Kleinbestellgebühr</td><td>${cents(o.parts.service)}</td></tr>`
+            : html`<tr><td>Gebühren${o.sub ? html` <span class="minus">(${SUB_NAME[SUBS[o.p]]}: Lieferung 0 €)</span>` : ''}</td><td>${o.feeUnknown ? 'unbekannt' : cents(o.fee)}</td></tr>`}
           ${o.discount ? html`<tr><td class="minus">Aktion ${o.label}</td><td class="minus">−${cents(o.discount)}</td></tr>` : ''}</table>
         ${o.missing.length ? html`<div class="note">Nicht im Angebot: ${o.missing.join(', ')}</div>` : ''}
         ${o.belowMin ? html`<div class="note">Mindestbestellwert ${cents(o.v.min_order_cents)} nicht erreicht</div>` : ''}
@@ -414,4 +435,38 @@ async function renderFavs() {
       <p class="note">Die Station prüft deine Favoriten zweimal am Tag auf Aktionen und reduzierte Gerichte.</p>`
       : html`<div class="empty">Noch keine Favoriten. Tippe bei einem Restaurant auf das Herz.</div>`}`);
   bindFavs();
+}
+
+
+// ---------- Einstellungen ----------
+async function renderSettings() {
+  await loadRestaurants(true);
+  const subs = new Set(delivery?.subscriptions || []);
+  render(html`<div class="top"><a class="back" href="#/" style="background:var(--card)">${ICON.back}</a><h1 style="margin:0">Einstellungen</h1></div>
+    <h2>Lieferadresse</h2>
+    <div class="panel"><div>${delivery?.address || 'Zuhause (Ort aus MarsiHome)'}</div>
+      <button class="btn ghost full" id="addr2">Adresse ändern</button></div>
+    <h2>Eure Abos</h2>
+    <div class="panel">${Object.entries(SUB_NAME).map(([k, n]) => html`<label class="cline" style="cursor:pointer"><span class="n">${n}</span>
+      <input type="checkbox" data-sub="${k}" ${subs.has(k) ? raw('checked') : ''} style="width:22px;height:22px;accent-color:var(--accent)"></label>`)}</div>
+    <p class="note">Mit Abo rechnet der Vergleich ab ${cents(SUB_MIN)} Bestellwert ohne Liefergebühr. Service- und Kleinbestellgebühr bleiben. Persönliche Gutscheine sieht die Station nicht, weil sie ohne eure Konten lädt.</p>
+    <button class="btn ghost full" id="logout">Abmelden</button>`);
+  view.querySelectorAll('[data-sub]').forEach((c) => { c.onchange = async () => {
+    const next = new Set(delivery?.subscriptions || []);
+    c.checked ? next.add(c.dataset.sub) : next.delete(c.dataset.sub);
+    const { error } = await sb.from('lr_settings').upsert({ household_id: household, subscriptions: [...next] });
+    if (error) { toast('Speichern fehlgeschlagen'); c.checked = !c.checked; return; }
+    delivery = { ...(delivery || {}), subscriptions: [...next] };
+    toast('Gespeichert');
+  }; });
+  document.getElementById('addr2').onclick = async () => {
+    const a = prompt('Lieferadresse (Straße Nr., PLZ Ort):', delivery?.address || '');
+    if (!a || a.trim() === delivery?.address) return;
+    const { error } = await sb.from('lr_settings').upsert({ household_id: household, address: a.trim(), lat: null, lon: null });
+    if (error) return toast('Speichern fehlgeschlagen');
+    await sb.from('lr_requests').insert({ household_id: household, kind: 'discover', platform: 'wolt', target: 'adresse' });
+    toast('Adresse gespeichert – Station lädt die Restaurants dort');
+    loadRestaurants(true).then(renderSettings);
+  };
+  document.getElementById('logout').onclick = async () => { await sb.auth.signOut(); location.hash = '#/'; };
 }
