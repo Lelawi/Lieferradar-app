@@ -310,7 +310,13 @@ async function renderVenue(gid) {
   const loadingMenu = stale.filter((v) => v.platform === 'wolt' || v.menu_at || Date.now() - new Date(v.created_at) < 10 * 60_000);
   for (const v of stale) await request('menu', v.platform, v.platform === 'wolt' ? v.slug : v.url);
   const menu = menuCache[gid]?.length ? menuCache[gid] : await loadMenu(r);
-  const cats = [...new Set(menu.map((i) => i.category || 'Weitere'))];
+  // Angebote zuerst: reduzierte Gerichte und Gerichte mit Aktion (2 für 1, % …) als eigene Rubrik ganz oben
+  const DEALS = '🔥 Angebote';
+  const isDeal = (it) => PLATFORMS.some((p) => it.prices[p] && (it.prices[p].orig
+    || (r.promos || []).some((x) => x.platform === p && !x.general && x.items?.includes(it.prices[p].ext))));
+  const dealItems = menu.filter(isDeal);
+  const cats = [...(dealItems.length ? [DEALS] : []), ...new Set(menu.map((i) => i.category || 'Weitere'))];
+  const inCat = (c) => c === DEALS ? dealItems : menu.filter((it) => (it.category || 'Weitere') === c);
   const inCart = cart?.group === gid ? cart.lines : {};
   const priceRow = (it) => {
     const avail = PLATFORMS.filter((p) => it.prices[p]);
@@ -324,10 +330,10 @@ async function renderVenue(gid) {
     <h1 style="margin-top:14px">${r.name}</h1>
     <div class="muted small">${r.rating ? `★ ${(Number(r.rating) / 2).toFixed(1).replace('.', ',')} (${r.ratingCount || 0}) · ` : ''}${r.cuisine.join(', ')}</div>
     <div class="compare">${PLATFORMS.map((p) => compareCol(r, p))}</div>
-    ${(r.promos?.length || r.itemDeals.length) ? html`<div class="deals">${(r.promos || []).map((p) => html`<div class="deal"><b>${PNAME[p.platform]}</b><span>${promoShort(p)}${p.plus ? ' · nur mit Wolt+' : ''}${p.general ? ' · vermutlich nur für Neukunden, nicht eingerechnet' : ''}</span></div>`)}</div>` : ''}
+    ${(r.promos?.length || r.itemDeals.length) ? html`<div class="deals">${[...(r.promos || [])].sort((a, b) => Number(!!a.general) - Number(!!b.general)).map((p) => html`<div class="deal"><b>${PNAME[p.platform]}</b><span>${promoShort(p)}${p.plus ? ' · nur mit Wolt+' : ''}${p.general ? ' · vermutlich nur für Neukunden, nicht eingerechnet' : ''}</span></div>`)}</div>` : ''}
     ${loadingMenu.length ? html`<div class="note"><span class="spinner" style="display:inline-block;vertical-align:middle;margin-right:6px"></span>Station holt gerade aktuelle Preise …</div>` : ''}
     ${menu.length ? html`<div class="cats">${cats.map((c, i) => html`<a class="chip" href="#cat${i}" data-jump="cat${i}">${c}</a>`)}</div>
-      ${cats.map((c, i) => html`<h3 id="cat${i}">${c}</h3>${menu.filter((it) => (it.category || 'Weitere') === c).map((it) => html`
+      ${cats.map((c, i) => html`<h3 id="cat${i}">${c}</h3>${inCat(c).map((it) => html`
         <div class="item"><div class="txt"><div class="n">${it.name}</div>${it.description ? html`<div class="d">${it.description}</div>` : ''}${priceRow(it)}</div>
           ${it.image ? html`<div class="pic" style="${bg(it.image)}">${inCart[it.key] ? html`<span class="qty">${inCart[it.key]}</span>` : ''}<button class="add" data-add="${it.key}" aria-label="Hinzufügen">+</button></div>`
             : html`<div style="position:relative">${inCart[it.key] ? html`<span class="qty">${inCart[it.key]}</span>` : ''}<button class="add" data-add="${it.key}" aria-label="Hinzufügen">+</button></div>`}
